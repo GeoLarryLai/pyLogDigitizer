@@ -101,9 +101,10 @@ def thin_vertical_lines(block: np.ndarray, keep_px: int = 2, frac: float = 0.5) 
     for a, b in _runs(on.astype(bool)):
         if b - a <= keep_px:
             continue
-        while a > 0 and cf[a - 1] >= frac / 4:
-            a -= 1
-        while b < len(cf) and cf[b] >= frac / 4:
+        a0, b0 = a, b      # widen to the line's soft edges, at most 3 px a side (on a straight
+        while a > 0 and a0 - a < 3 and cf[a - 1] >= frac / 4:      # scan a dense horizontal grid
+            a -= 1                                                  # keeps every column above frac/4)
+        while b < len(cf) and b - b0 < 3 and cf[b] >= frac / 4:
             b += 1
         c = (a + b - keep_px) // 2
         keep = out[:, c:c + keep_px].copy()

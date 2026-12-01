@@ -78,9 +78,13 @@ fn trace_dp_seg<'py>(py: Python<'py>, cost: PyReadonlyArray2<'py, f64>, max_step
 /// DP trace with segment cost and curve-identity term: entering a cell whose stroke id
 /// (labels, 0 = no ink) differs from the previous cell's id costs switch_cost.
 /// Same algorithm as pylogdigitizer.curve_tracing._dp_numba.
+/// paper_jump: a sideways move costs paper_jump per blank-paper cell (cost >= 0.99 on both rows)
+/// it passes over beyond the first paper_free (0 = off): jumping between curves over paper is dear.
 #[pyfunction]
+#[pyo3(signature = (cost, labels, max_step, smooth, seg_weight, switch_cost, paper_jump=0.0, paper_free=0))]
 fn trace_dp_lab<'py>(py: Python<'py>, cost: PyReadonlyArray2<'py, f64>, labels: PyReadonlyArray2<'py, i32>,
-                     max_step: usize, smooth: f64, seg_weight: f64, switch_cost: f64) -> PyResult<Bound<'py, PyArray1<i32>>> {
+                     max_step: usize, smooth: f64, seg_weight: f64, switch_cost: f64, paper_jump: f64,
+                     paper_free: usize) -> PyResult<Bound<'py, PyArray1<i32>>> {
     let c = cost.as_array();
     let l = labels.as_array();
     let (h, w) = c.dim();
@@ -90,6 +94,7 @@ fn trace_dp_lab<'py>(py: Python<'py>, cost: PyReadonlyArray2<'py, f64>, labels: 
         let mut acc: Vec<f64> = c_vec[0..w].to_vec();
         let mut nxt = vec![0f64; w];
         let mut pref = vec![0f64; w + 1];
+        let mut ppr = vec![0f64; w + 1];
         let mut back = vec![0i32; h * w];
         let inv_seg: Vec<f64> = (0..=w).map(|d| seg_weight / ((d + 1) as f64)).collect();
         let sm_tab: Vec<f64> = (0..=w).map(|d| smooth * (d as f64)).collect();
@@ -99,7 +104,8 @@ fn trace_dp_lab<'py>(py: Python<'py>, cost: PyReadonlyArray2<'py, f64>, labels: 
             let ly = &l_vec[y * w .. (y + 1) * w];
             let ly1 = &l_vec[(y - 1) * w .. y * w];
             let back_row = &mut back[y * w .. (y + 1) * w];
-            for x in 0..w { pref[x + 1] = pref[x] + cy[x].min(cy1[x]); }
+            for x in 0..w { let m = cy[x].min(cy1[x]); pref[x + 1] = pref[x] + m;
+                            ppr[x + 1] = ppr[x] + if m >= 0.99 { 1.0 } else { 0.0 }; }
             for x in 0..w {
                 let lo = x.saturating_sub(max_step);
                 let hi = (x + max_step).min(w - 1);
@@ -111,6 +117,7 @@ fn trace_dp_lab<'py>(py: Python<'py>, cost: PyReadonlyArray2<'py, f64>, labels: 
                 for px in lo..x {
                     let d = x - px;
                     let mut v = acc[px] + sm_tab[d] + (pref_x1 - pref[px]) * inv_seg[d];
+                    if paper_jump != 0.0 { let n = ppr[x] - ppr[px + 1]; if n > paper_free as f64 { v += paper_jump * (n - paper_free as f64); } }
                     if use_sw && lx != ly1[px] { v += switch_cost; }
                     if v < best { best = v; arg = px; }
                 }
@@ -122,6 +129,7 @@ fn trace_dp_lab<'py>(py: Python<'py>, cost: PyReadonlyArray2<'py, f64>, labels: 
                 for px in (x + 1)..=hi {
                     let d = px - x;
                     let mut v = acc[px] + sm_tab[d] + (pref[px + 1] - pref_x) * inv_seg[d];
+                    if paper_jump != 0.0 { let n = ppr[px] - ppr[x + 1]; if n > paper_free as f64 { v += paper_jump * (n - paper_free as f64); } }
                     if use_sw && lx != ly1[px] { v += switch_cost; }
                     if v < best { best = v; arg = px; }
                 }

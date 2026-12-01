@@ -37,7 +37,7 @@ from pylogdigitizer import curve_tracing as ct, depth_calibration as dc
 from pylogdigitizer.assisted_tracing import AssistedSession, SessionError, UNITS
 from pylogdigitizer.depth_calibration import CalibrationError
 from pylogdigitizer.track_grid_detection import LayoutError
-from pylogdigitizer.web_editor.app import _clean, _Entry, catalog, SETTING_KEYS
+from pylogdigitizer.web_editor.app import _clean, _Entry, catalog, SETTING_KEYS, catalog_runs_for, apply_profile_scales
 from pylogdigitizer.web_editor.tiles import TilePyramid
 from pylogdigitizer.app.shell import ExportGuard, UndoStack
 
@@ -76,7 +76,8 @@ def unique_keys(names) -> list[str]:
 UPLOAD_MAX = 1 << 30          # 1 GiB per uploaded file
 EXPECTED = (SessionError, CalibrationError, LayoutError, ValueError, FileNotFoundError)
 SNAP_ATTRS = ("dm", "depth_anchors", "depth_checks", "depth_source", "section", "pan", "width", "_prob_map", "anchors",
-              "excluded", "excluded_ids", "anchor_window_ft", "backup_intervals", "hidden_intervals", "values", "wraps", "scale", "track",
+              "excluded", "excluded_ids", "anchor_window_ft", "backup_intervals", "hidden_intervals", "main_intervals",
+              "present_intervals", "present_intervals_user", "print_blocks", "marks", "values", "wraps", "scale", "track",
               "trace_kw", "first_depth", "label_interval", "errors", "depth_section", "depth_sections",
               "strokes", "decisions", "change_log", "_spots", "grid_lattice", "_pan_raw", "grid_fit")
 # editor routes that write files: blocked in the app (the Export step is the only writer)
@@ -187,6 +188,18 @@ def scale_fraction(v: np.ndarray, left: float, right: float, typ: str) -> np.nda
     return (v - left) / (right - left)
 
 
+def _label_depths(s, rows) -> list:
+    """Each depth label's value as the depth map reads it (the label sequence: misread / unread
+    labels get their place in the 100-ft steps), rounded to the label step. None without a map."""
+    if s.dm is None or len(rows) < 2:
+        return [None] * len(rows)
+    d = np.asarray(s.dm(np.asarray(rows, float)), float)
+    step = float(np.median(np.abs(np.diff(d))))
+    nice = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000]
+    step = min(nice, key=lambda n: abs(n - step))
+    return [float(round(v / step) * step) for v in d]
+
+
 def wrap_side(left, right, bl, br) -> str:
     return "right" if abs(bl - right) <= abs(br - left) else "left"
 
@@ -247,11 +260,19 @@ class MaskPyramid(TilePyramid):
 def curve_public(c: dict) -> dict:
     s = c.get("s")
     out = {k: c.get(k) for k in ("id", "track", "cls", "kind", "pattern", "color", "coverage", "name", "unit",
-                                 "left", "right", "type", "backup", "header", "review", "ref")}
+                                 "left", "right", "type", "backup", "header", "review", "ref",
+                                 "scale_source", "scale_note", "scale_frac")}
+    out["tags"] = dict(c.get("tags") or {"line_style": "", "overlaps": []})
     if s is not None:
         out.update(left=s.scale["left"], right=s.scale["right"], type=s.scale["type"], backup=s.scale.get("backup"),
                    wrap_side=s.scale.get("wrap_side"), traced=s.T is not None, n_anchors=len(s.anchors),
-                   errors={k: v for k, v in s.errors.items() if k in ("wrap_note", "layout_note", "section", "depth")})
+                   errors={k: v for k, v in s.errors.items() if k in ("wrap_note", "layout_note", "section", "depth",
+                                                                                "depth_extrapolated")})
+        if s.scale.get("frac") is not None:
+            out["scale_frac"] = s.scale.get("frac")
+    # assumed / note-only scale: do not present a 0–1 placeholder as a measured scale
+    if (c.get("scale_source") == "assumed" and c.get("left") is None):
+        out["left"] = out["right"] = None
     return out
 
 
@@ -268,12 +289,8 @@ def select_curve(e: _Entry, cid: str) -> None:
 def curve_series(c: dict):
     """(depth, value) of one curve: the session values, with off-scale stretches on identified
     curves handled as in the notebooks (wrapped -> backup scale, clipped -> null)."""
-    s = c["s"]
-    if c.get("kind") == "single":
-        R = s.result()
-        return np.asarray(R["depth"], float), np.asarray(R["value"], float)
     from pylogdigitizer.workflows import color_curve_values
-    return color_curve_values(s)
+    return color_curve_values(c["s"])
 
 
 def logs_table(e, ids=None, step: float = 0.5) -> dict:
@@ -424,8 +441,10 @@ def install(app, root: Path, runner) -> None:
                   initial_scale=e.app["initial_scale"], name=e.app["name"])
         st.update(depth_sections=e.base.depth_sections, depth_section=e.base.depth_section, rotate=e.app.get("rotate", 0.0),
                   active=getattr(e, "active", None), kind=(getattr(e, "ident", None) or {}).get("kind", "single"),
-                  n_curves=len(getattr(e, "curves", [])), scan_name=e.app.get("scan_stem"), las=e.base.las_path and _display_path(e.base.las_path, root),
-                  skew=[float(a) for a in e.base.L.skew_deg] if e.base.L is not None else [])
+                  n_curves=len(getattr(e, "curves", [])), multi_notes=list(e.app.get("multi_notes") or []),
+                  scan_name=e.app.get("scan_stem"), las=e.base.las_path and _display_path(e.base.las_path, root),
+                  skew=[float(a) for a in e.base.L.skew_deg] if e.base.L is not None else [],
+                  straightened=bool((e.app.get("straighten") or {}).get("applied")))
         inp = e.app.get("input") or {}
         st.update(input=dict(kind=inp.get("kind"), used=inp.get("used", "scan"), method=inp.get("method", "auto"),
                              page=inp.get("page", 0), n_pages=inp.get("n_pages", 1),
@@ -440,6 +459,7 @@ def install(app, root: Path, runner) -> None:
                              body_rows=list(col["body_rows"]) if col.get("body_rows") else None,
                              reviews=col.get("reviews") or {},
                              source=col.get("source")))
+        st["grid_removed_available"] = bool((e.app.get("straighten") or {}).get("applied")) and not bool(col.get("is_color"))
         if s.dm is not None and s.depth_anchors:
             a = np.array(s.depth_anchors, float)
             st["residuals"] = _clean(np.c_[a[:, 1], dc.residuals(s.depth_anchors, s.dm)].tolist()) if len(a) > 2 else []
@@ -486,9 +506,11 @@ def install(app, root: Path, runner) -> None:
         from pylogdigitizer import curve_identify as ci
         from pylogdigitizer.workflows import open_color_curve
         s = e.base
+        runs = catalog_runs_for(root, e.app.get("scan_stem") or s.scan_path, well=e.base.well)
         if s.L is None or not s.L.track_names:
             e.curves = [dict(id="c1", track=s.track, cls="", kind="single", pattern="", color="#d62728", coverage=None,
                              name=s.curve, unit="", header="", review=[], ref=None, s=s)]
+            apply_profile_scales(e.curves, runs)
             select_curve(e, "c1")
             return
         col = e.app["color"]; rgb = None
@@ -500,8 +522,26 @@ def install(app, root: Path, runner) -> None:
         e.ident = ID
         if rgb is not None:
             col.update(palette=ID["palette"], names=list(ID["names"]), body_rows=list(ID["body_rows"]))
+        # straightened black-and-white scan: grid lines are exact rows / columns, so they are erased
+        # before tracing (crossings kept) instead of being kept as neutral lines the trace can ride
+        straight_bw = bool((e.app.get("straighten") or {}).get("applied")) and rgb is None
+        if not ID["curves"]:               # no line style stood out: the loaded session is the one curve
+            if straight_bw:                # three candidates on the whole track, the user picks
+                from pylogdigitizer.line_styles import LINE_TRACE_PRESET   # keep small pieces (a wrapped piece
+                s.trace_kw.update(LINE_TRACE_PRESET, grid_removed="straight", n_curves=3)  # at the edge is small)
+                if s.scale.get("backup"):  # wrap only when a backup scale exists (same as digitize_curve)
+                    s.trace_kw["wrap"] = s.scale.get("wrap_side") or "right"
+                if s.pan is not None:
+                    s.auto_trace()
+            e.curves = [dict(id="c1", track=s.track, cls="", kind="single", pattern="", color="#d62728", coverage=None,
+                             name=s.curve, unit="", header="", review=[], ref=None, s=s)]
+            apply_profile_scales(e.curves, runs)
+            select_curve(e, "c1")
+            return
         e.work_dir = Path(tempfile.mkdtemp(prefix="work_", dir=run_dir))
         st = e.app["settings"]; preset = ci.trace_preset(ID)
+        if straight_bw:
+            preset["grid_removed"] = "straight"
         preset.update({k: v for k, v in (st.get("trace_kw") or {}).items() if k not in preset})
         cols = None
         if s.las_path:
@@ -512,29 +552,108 @@ def install(app, root: Path, runner) -> None:
         for k, c in enumerate(curves):
             j.progress(n0 + 1 + k, N, f"tracing {c['name']} ({c['cls']}, {c['track']}) on its own working image")
             from pylogdigitizer.curve_ink import save_ink_tif
-            tif = save_ink_tif(ci.working_image(ID, c), e.work_dir / f"working_{c['id']}.tif")
+            kw_c = dict(preset)
+            if straight_bw and c["kind"] == "style":
+                # straightened black-and-white scan: trace the whole (grid-free) track and prefer this
+                # curve's line style, instead of a working image holding only that style's pieces
+                # (pieces mis-sorted into another style left gaps the trace parked in)
+                tif = Path(s.scan_path); kw_c["prefer_style"] = c["cls"]
+            else:
+                tif = save_ink_tif(ci.working_image(ID, c), e.work_dir / f"working_{c['id']}.tif")
             cv = dict(name=c["name"], track=c["track"], left=c["left"], right=c["right"], scale_type=c["type"],
                       backup=c.get("backup"))
-            if c["name"] == e.app["curve"]:           # the preset of the catalogue entry (dataset profile)
-                for key in ("backup", "wrap_side", "use_hatch"):
-                    if st.get(key) is not None:
-                        cv[key] = tuple(st[key]) if key == "backup" else st[key]
-                if st.get("scale") is not None:
-                    cv["left"], cv["right"] = st["scale"]
+            if cv["scale_type"] == "log" and min(cv["left"], cv["right"]) <= 0:
+                cv["left"], cv["right"] = 1.0, 100.0  # scale not read yet (0-1 placeholder): any valid log
+                                                      # range; the curve keeps its "scale" review flag
+            run = next((r for r in runs if str(r.get("curve") or "").upper() == str(c["name"]).upper()), None)
+            st_c = dict((run or {}).get("settings") or {})
+            if not st_c and c["name"] == e.app["curve"]:
+                st_c = st
+            for key in ("backup", "wrap_side", "use_hatch"):
+                if st_c.get(key) is not None:
+                    cv[key] = tuple(st_c[key]) if key == "backup" else st_c[key]
+            if st_c.get("scale") is not None:
+                cv["left"], cv["right"] = st_c["scale"]
+            if st_c.get("scale_type"):
+                cv["scale_type"] = st_c["scale_type"]
+            if st_c.get("scale_frac") is not None:
+                cv["scale_frac"] = st_c["scale_frac"]
+            # wrap only when a backup scale exists, same as digitize_curve: a wrap_side
+            # with no backup would jump a non-wrapping curve across the track
+            if straight_bw and cv.get("backup"):
+                kw_c["wrap"] = cv.get("wrap_side") or "right"
             scaled = "scale" not in c["review"]
-            cs = open_color_curve(tif, cv, s.well, dict(preset), x_range=ID["tracks"][c["track"]],
+            cs = open_color_curve(tif, cv, s.well, kw_c, x_range=ID["tracks"][c["track"]],
                                   first_depth=s.first_depth, label_interval=s.label_interval,
-                                  auto_backup=scaled, las_path=s.las_path)
+                                  auto_backup=scaled, las_path=s.las_path, layout=s.L)
+            if cs.dm is None and s.depth_anchors and cs.L is not None:   # depth numbers not read on this
+                try:                                                     # curve's image: use the sheet's
+                    cs.set_depth_anchors(s.depth_anchors); cs.errors.pop("depth", None)
+                    cs.set_section(track=c["track"]); cs.errors.pop("section", None)
+                    if cs.pan is not None:
+                        cs.auto_trace()
+                except Exception as ex:
+                    cs.errors["depth"] = str(ex)
             c["ref"] = match_ref_curve(c["name"], cols) if cols else None
             cs.ref_curve = c["ref"]
+            fr = cv.get("scale_frac")
+            if fr is not None:
+                from pylogdigitizer.workflows import _norm_scale_frac
+                fr = _norm_scale_frac(fr)
+                if fr:
+                    c["scale_frac"] = fr
+                    cs.scale["frac"] = fr
             c["s"] = cs
+        if straight_bw or rgb is not None:   # two or more curves in one track: picked by line (as many
+            from pylogdigitizer.workflows import trace_by_lines      # lines as the header names), style or
+            notes = []                                               # colour a vote
+            for t in sorted({c["track"] for c in curves}):
+                grp = [c for c in curves if c["track"] == t and (c["kind"].startswith("color") if rgb is not None
+                                                                 else c["kind"] == "style")]
+                if len(grp) > 1:
+                    j.progress(N - 1, N, f"tracing the {len(grp)} curves of {t} by line")
+                    notes += trace_by_lines(grp)
+            dropped = [c for c in curves if c.get("drop")]
+            names = {c["name"] for c in dropped}
+            leftover = {}
+            for c in dropped:                     # header names freed by a drop go to remaining unnamed curves
+                if c.get("header"):
+                    leftover.setdefault(c["track"], []).append(c)
+                curves.remove(c)
+            for c in curves:
+                c["review"] = [r for r in (c.get("review") or []) if not any(f"with {n}" in r for n in names)]
+            for t, metas in leftover.items():
+                need = [c for c in curves if c["track"] == t and not c.get("header")]
+                need.sort(key=lambda c: -(c.get("coverage") or 0))
+                for c, m in zip(need, metas):
+                    for o_ in curves:                 # review lines that named it by its old name
+                        o_["review"] = [r.replace(f"with {c['name']}", f"with {m['name']}") for r in (o_.get("review") or [])]
+                    for k in ("name", "unit", "left", "right", "type", "backup", "header"):
+                        c[k] = m.get(k)
+                    if "name" in (c.get("review") or []):
+                        c["review"] = ["name (header order)" if r == "name" else r for r in c["review"]]
+                    if c.get("s") is not None:
+                        c["s"].curve = c["name"]
+                        if None not in (c.get("left"), c.get("right")):
+                            c["s"].set_scale(c["left"], c["right"], c.get("type") or "linear",
+                                             backup=c.get("backup"), wrap_side=c["s"].scale.get("wrap_side"))
+            used = set()
+            for i, c in enumerate(curves, 1):
+                c["id"] = f"c{i}"
+                nm, n = c["name"], 2
+                while c["name"] in used:
+                    c["name"] = f"{nm}_{n}"; n += 1
+                used.add(c["name"])
+            e.app["multi_notes"] = list(dict.fromkeys(c["drop"] for c in dropped))
         e.curves = curves
+        apply_profile_scales(e.curves, runs)
         want = next((c for c in curves if c["name"] == e.app["curve"]), curves[0] if curves else None)
         if want is None:
             raise ValueError("no curves found on this scan")
         select_curve(e, want["id"])
 
-    def build_entry(scan: Path, las, body: dict, j, sid: str | None = None, rotate: float = 0.0) -> _Entry:
+    def build_entry(scan: Path, las, body: dict, j, sid: str | None = None, rotate: float = 0.0,
+                    straight: dict | None = None) -> _Entry:
         st = dict(body.get("settings") or {}); kw = {k: st[k] for k in SETTING_KEYS if k in st}
         for k in ("scale", "backup", "x_range", "rows"):
             if kw.get(k) is not None:
@@ -546,6 +665,12 @@ def install(app, root: Path, runner) -> None:
         src = scan
         if rotate:
             src = rotated_copy(scan, rotate)
+        raw = src
+        if straight:                       # 0.5.0: the straightened copy is analysed instead
+            j.progress(0, 10, "straightening the scan")
+            even_info = {}
+            src = straightened_copy(raw, straight["lattice"], bool(straight.get("even_depth", True)), even_info)
+            straight = dict(straight, even_info=even_info)
         N0 = 6
         s = AssistedSession(src, curve=curve, well=well, las_path=las, auto_layout=bool(body.get("auto_layout", True)), **kw)
         s.open(progress=lambda i, n, m: j.progress(i, N0 + 4, m))
@@ -553,7 +678,8 @@ def install(app, root: Path, runner) -> None:
         e.guard = ExportGuard(guard_default / f"{safe_name(s.well, 'well')}_{safe_name(scan.stem, 'scan')}")
         e.app = dict(name="", scan_stem=scan.name, curve=curve, initial_scale=dict(s.scale), header_rows=None, header_ocr=None,
                      header_choice=None, settings=st, label_values=None, rotate=float(rotate), body=dict(body),
-                     color=dict(is_color=False, confirmed=False, source=str(src)))
+                     color=dict(is_color=False, confirmed=False, source=str(src)), raw_src=str(raw),
+                     straighten=dict(straight, applied=True) if straight else None)
         labels = names = rgb = None
         try:
             from pylogdigitizer.scan_io import is_color_scan, load_rgb
@@ -586,6 +712,12 @@ def install(app, root: Path, runner) -> None:
         if e.app["color"].get("is_color"):
             e.app["color"]["curve_color"] = next((c["cls"] for c in e.curves if c["id"] == e.active), None)
         e.tiles.level(max(0, e.tiles.max_level - 6))
+        if (e.app.get("straighten") or {}).get("applied") and not e.app["color"].get("is_color"):
+            try:
+                e.grid_tiles = TilePyramid(grid_removed_ink(e))
+                e.grid_tiles.level(max(0, e.grid_tiles.max_level - 6))
+            except Exception:
+                pass
         return e
 
     def rotated_copy(scan: Path, deg: float) -> Path:
@@ -600,6 +732,13 @@ def install(app, root: Path, runner) -> None:
         from PIL import Image
         Image.fromarray(out).save(q)
         return q
+
+    def straightened_copy(src: Path, lattice: dict, even_depth: bool = True, even_info: dict | None = None) -> Path:
+        from pylogdigitizer import straighten as sg
+        from pylogdigitizer.grid_rectify import Lattice
+        d = Path(tempfile.mkdtemp(prefix="straight_", dir=run_dir))
+        return sg.straighten_file(src, d / (Path(src).stem + ".tif"), Lattice.from_dict(lattice),
+                                 even_depth=even_depth, even_info=even_info)
 
     def detect(scan: Path, page: int = 0) -> dict:
         from pylogdigitizer.input_kind import detect_input_kind
@@ -671,7 +810,7 @@ def install(app, root: Path, runner) -> None:
             if use == "vector":
                 e = build_vector(scan, las, body, j, page)
             else:
-                e = build_entry(scan, las, body, j)
+                e = build_entry(scan, las, body, j, straight=auto_straight(scan, body, j) if use == "scan" else None)
                 if use == "mixed":
                     from pylogdigitizer.pdf_vector.mixed import mixed_header, apply_mixed_header
                     from pylogdigitizer.curve_identify import track_ranges
@@ -721,10 +860,490 @@ def install(app, root: Path, runner) -> None:
         b = dict(e.app["body"]); scan = resolve(b.get("scan"))
 
         def work(j):
-            n = build_entry(scan, e.base.las_path, b, j, sid=sid, rotate=deg)
+            had = bool((sg_state(e) or {}).get("applied"))     # straightened before: straighten the turned scan again
+            st = auto_straight(rotated_copy(scan, deg) if deg else scan, b, j) if had else None
+            n = build_entry(scan, e.base.las_path, b, j, sid=sid, rotate=deg, straight=st)
             sessions[sid] = n
             return dict(sid=sid, rotate=deg)
         return job(e, "Rotate", work)
+
+    # ---------------- 0.5.0 straighten (optional, Open scan): auto guides, manual edits, before / after, apply
+    from fastapi.responses import Response
+    from pylogdigitizer import straighten as sg, seg_models as sm
+    from pylogdigitizer.grid_rectify import Lattice
+    app.state.seg_model = sm.BASE          # segmenter used for straightening and training labels
+    app.state.save_fixes = True            # app fixes are saved as training data (training_data/ in the project)
+
+    def seg_path() -> str:
+        try:
+            return sm.model_path(root, app.state.seg_model)
+        except FileNotFoundError:
+            app.state.seg_model = sm.BASE
+            return sm.model_path(root, sm.BASE)
+
+    def view_L(e: _Entry):
+        """Layout whose deskew maps raw scan pixels to the viewer (None: the viewer shows the raw scan)."""
+        L = e.base.L
+        return None if L is None or e.app["color"].get("is_color") or not len(L.skew_deg) else L
+
+    def raw_to_view(e, x, y):
+        x = np.asarray(x, float); y = np.asarray(y, float); L = view_L(e)
+        if L is None:
+            return x, y
+        from pylogdigitizer.qc_overlay import strip_to_sheet
+        xd = x - L.x_offset; yd = y - L.y_offset
+        for _ in range(2):                  # the deskew block depends on the viewer row: two passes settle it
+            xs, ys = strip_to_sheet(L, xd, yd); yd = yd + (y - ys)
+        return xd, yd
+
+    def view_to_raw(e, x, y):
+        L = view_L(e)
+        if L is None:
+            return float(x), float(y)
+        from pylogdigitizer.qc_overlay import strip_to_sheet
+        xs, ys = strip_to_sheet(L, np.array([float(x)]), np.array([float(y)]))
+        return float(xs[0]), float(ys[0])
+
+    def raw_ink(e):
+        if getattr(e, "sg_ink", None) is None or e.sg_ink[0] != e.app["raw_src"]:
+            from pylogdigitizer.scan_io import load_ink
+            e.sg_ink = (e.app["raw_src"], load_ink(e.app["raw_src"]))
+        return e.sg_ink[1]
+
+    def auto_straight(scan: Path, body: dict, j) -> dict | None:
+        """Guides for a scan as it opens: the app always works on the straightened scan with evenly
+        spaced depth lines (the raw scan stays as the 'before' view). ``body.straighten`` = false skips it."""
+        if body.get("straighten", True) is False or not getattr(app.state, "auto_straighten", True):
+            return None
+        try:
+            from pylogdigitizer.scan_io import load_ink, is_color_scan
+            if is_color_scan(scan):            # colour scans are read by colour on the scan as loaded
+                return None
+            j.progress(0, 10, "finding crooked lines (straightening)")
+            lat, m = sg.detect(load_ink(scan), seg_path())
+            return dict(lattice=lat.to_dict(), auto=True, summary=sg.summary(m), even_depth=True, ver=1)
+        except Exception:                  # a scan the guides cannot be found on opens as loaded
+            return None
+
+    def sg_state(e) -> dict | None:
+        return e.app.get("straighten")
+
+    def sg_public(e) -> dict:
+        st = sg_state(e)
+        if not st:
+            return dict(has=False, applied=False, model=app.state.seg_model)
+        lat = Lattice.from_dict(st["lattice"])
+        out = dict(has=True, applied=bool(st.get("applied")), auto=bool(st.get("auto")), summary=st.get("summary"),
+                   rows=int(lat.X.shape[0]), cols=int(lat.X.shape[1]), flat=sg.is_flat(lat), ver=int(st.get("ver", 0)),
+                   model=app.state.seg_model, even_depth=bool(st.get("even_depth", True)))
+        if out["applied"]:
+            stages = ["original", "grid", "straightened"]
+            if out["even_depth"]:
+                stages.append("evened")
+            if not (e.app.get("color") or {}).get("is_color"):
+                stages.append("grid_removed")
+            ev = st.get("even_info") or {}
+            out["stages"] = stages
+            out["max_move_px"] = ev.get("max_move_px")
+            out["n_even_lines"] = ev.get("n_lines")
+            try:
+                ink = raw_ink(e)
+                box_e, box_w, box_r = _sg_stage_boxes(e, st, lat, ink, "log")
+                def _box(b, shape):
+                    if not b:
+                        return None
+                    r0, r1, c0, c1 = (int(v) for v in b)
+                    return dict(r0=r0, r1=r1, c0=c0, c1=c1, H=int(shape[0]), W=int(shape[1]))
+                even = np.asarray(e.base.ink)
+                out["windows"] = dict(raw=_box(box_r, ink.shape), warped=_box(box_w, lat.shape),
+                                      evened=_box(box_e, even.shape))
+            except Exception:
+                pass
+        if not out["applied"]:
+            xv, yv = raw_to_view(e, lat.X, lat.Y)
+            out["nodes"] = np.round(np.stack([xv, yv], -1), 1).tolist()
+        return _clean(out)
+
+    def sg_set(e, lat: Lattice, **kw) -> dict:
+        st = dict(sg_state(e) or {}); st.update(kw)
+        st.update(lattice=lat.to_dict(), applied=False, ver=int(st.get("ver", 0)) + 1)
+        e.app["straighten"] = st
+        return sg_public(e)
+
+    def need_raw_view(e):
+        if (sg_state(e) or {}).get("applied"):
+            raise HTTPException(400, "the scan is already straightened: press Edit guides (or Remove) first")
+        if e.app.get("raw_src") is None:
+            raise HTTPException(400, "straightening works on image scans only")
+
+    @app.get("/app/api/{sid}/straighten")
+    def sg_get(sid: str):
+        return sg_public(get(sid))
+
+    @app.post("/app/api/{sid}/straighten/detect")
+    def sg_detect(sid: str):
+        """Auto: measure the tilt of the track and depth lines with the selected segmenter and propose guides."""
+        e = get(sid); need_raw_view(e)
+
+        def work(j):
+            lat, m = sg.detect(raw_ink(e), seg_path(), progress=lambda i, n, msg: j.progress(i, n + 1, msg))
+            return sg_set(e, lat, auto=True, summary=sg.summary(m))
+        return job(e, "Find crooked lines", work)
+
+    @app.post("/app/api/{sid}/straighten/manual")
+    def sg_manual(sid: str):
+        """Start from flat guides (no warp) and place them by hand."""
+        e = get(sid); need_raw_view(e)
+        H, W = raw_ink(e).shape
+        return sg_set(e, sg.identity((H, W), rows=max(3, H // 3000 + 1), cols=3), auto=False, summary=None)
+
+    @app.post("/app/api/{sid}/straighten/edit")
+    def sg_edit(sid: str, body: dict = Body(...)):
+        """{op: move | add_row | add_col | del_row | del_col, i?, j?, x?, y?} (x, y in viewer pixels)."""
+        e = get(sid); need_raw_view(e); st = sg_state(e)
+        if not st:
+            raise HTTPException(400, "no guides yet: press Find crooked lines (or Place guides by hand)")
+        lat = Lattice.from_dict(st["lattice"]); op = body.get("op")
+        x, y = view_to_raw(e, body.get("x", 0), body.get("y", 0))
+        try:
+            if op == "move":
+                lat = sg.move_node(lat, int(body["i"]), int(body["j"]), x, y)
+            elif op == "add_row":
+                lat = sg.add_row(lat, x, y)
+            elif op == "add_col":
+                lat = sg.add_col(lat, x, y)
+            elif op == "del_row":
+                lat = sg.delete_row(lat, int(body["i"]))
+            elif op == "del_col":
+                lat = sg.delete_col(lat, int(body["j"]))
+            else:
+                raise HTTPException(400, "op must be move, add_row, add_col, del_row or del_col")
+        except (ValueError, IndexError, KeyError) as ex:
+            raise HTTPException(400, str(ex))
+        return sg_set(e, lat)
+
+    def _sg_stage_boxes(e, st, lat, ink, window: str):
+        """Same physical region in evened, warped, and raw coordinates. window=log is the
+        default zoomed lower-log crop; window=full returns (None, None, None)."""
+        if str(window).lower() != "log":
+            return None, None, None
+        s = e.base
+        px = float(s.dm.px_per_ft) if getattr(s, "dm", None) is not None else None
+        section = s.section["rows"] if getattr(s, "section", None) and s.section.get("rows") else None
+        if st.get("applied"):
+            even = np.asarray(e.base.ink)
+            box_e = sg.log_window(even.shape[0], even.shape[1], even_info=st.get("even_info"),
+                                  px_per_ft=px, section_rows=section, ink=even)
+            wr = sg.evened_to_warped_rows(st.get("even_info"), [box_e[0], box_e[1]])
+            H, W = lat.shape
+            box_w = (int(np.clip(round(float(wr[0])), 0, H)), int(np.clip(round(float(wr[1])), 0, H)),
+                     int(np.clip(box_e[2], 0, W)), int(np.clip(box_e[3], 0, W)))
+            if box_w[1] <= box_w[0]:
+                box_w = (0, H, 0, W)
+            box_r = sg.raw_box(lat, box_w[0], box_w[1], box_w[2], box_w[3], pad=40, shape=ink.shape)
+            c0, c1 = sg.ink_cols(ink, box_r[0], box_r[1])
+            box_r = (box_r[0], box_r[1], c0, c1)
+            return box_e, box_w, box_r
+        box_r = sg.log_window(ink.shape[0], ink.shape[1], px_per_ft=px, section_rows=section, ink=ink)
+        box_w = sg.warped_box(lat, box_r[0], box_r[1], box_r[2], box_r[3], pad=8, shape=lat.shape)
+        return box_w, box_w, box_r
+
+    STAGE_MAX = 10000
+
+    def _resize_grey(g, max_side=STAGE_MAX):
+        """Downsample a grey sheet so the longest side is at most ``max_side`` (viewer tiles)."""
+        import cv2
+        g = np.asarray(g)
+        H, W = g.shape[:2]
+        if max(H, W) <= max_side:
+            return g
+        s = max_side / max(H, W)
+        return cv2.resize(g, (max(1, int(round(W * s))), max(1, int(round(H * s)))), interpolation=cv2.INTER_AREA)
+
+    def _scaled_lat(lat, src_hw, dst_hw):
+        sy, sx = dst_hw[0] / src_hw[0], dst_hw[1] / src_hw[1]
+        return Lattice(lat.X * sx, lat.Y * sy, lat.u * sx, lat.v * sy, (int(dst_hw[0]), int(dst_hw[1])))
+
+    def _warp_stage(e, lat):
+        """Warp-only grey sheet, downsampled to STAGE_MAX so the viewer stays in memory."""
+        import cv2
+        from pylogdigitizer import grid_rectify as gr
+        g = sg.as_grey(raw_ink(e))
+        H, W = lat.shape
+        s = min(1.0, STAGE_MAX / max(H, W, g.shape[0], g.shape[1]))
+        if s < 1:
+            g = cv2.resize(g, (max(1, int(round(g.shape[1] * s))), max(1, int(round(g.shape[0] * s)))),
+                           interpolation=cv2.INTER_AREA)
+            lat = _scaled_lat(lat, (H, W), (max(1, int(round(H * s))), max(1, int(round(W * s)))))
+        return gr.rectify_image(g, lat, out_shape=lat.shape, order=1)
+
+    def stage_tiles(e, which: str):
+        """Deep Zoom pyramid of one straighten stage (grey scan, no baked overlay)."""
+        which = {"before": "grid", "after": "straightened"}.get(which, which)
+        store = getattr(e, "stage_tiles", None)
+        if store is None:
+            e.stage_tiles = store = {}
+        if which in store:
+            return store[which]
+        st = sg_state(e)
+        if not st:
+            raise HTTPException(404, "no guides")
+        lat = Lattice.from_dict(st["lattice"])
+        if which in ("original", "grid"):
+            pyr = TilePyramid(_resize_grey(sg.as_grey(raw_ink(e))))
+            store["original"] = store["grid"] = pyr
+            return pyr
+        if which == "straightened":
+            warped = getattr(e, "sg_warped", None)
+            if warped is None:
+                e.sg_warped = _warp_stage(e, lat)
+                warped = e.sg_warped
+            store[which] = TilePyramid(warped)
+            return store[which]
+        if which == "evened":
+            if not st.get("applied"):
+                raise HTTPException(404, "straighten the scan first")
+            store[which] = e.tiles
+            return store[which]
+        if which == "grid_removed":
+            if not st.get("applied") or (e.app.get("color") or {}).get("is_color"):
+                raise HTTPException(404, "grid-removed view is for a straightened black-and-white scan")
+            store[which] = grid_removed_tiles(e)
+            return store[which]
+        raise HTTPException(400, "which must be original, grid, straightened, evened or grid_removed")
+
+    @app.get("/app/api/{sid}/straighten/preview/{which}.dzi")
+    def sg_stage_dzi(sid: str, which: str):
+        """Deep Zoom descriptor of one straighten stage, for the main viewer."""
+        e = get(sid)
+        return Response(stage_tiles(e, which).dzi_xml(), media_type="application/xml")
+
+    @app.get("/app/api/{sid}/straighten/preview/{which}_files/{level}/{name}")
+    def sg_stage_tile(sid: str, which: str, level: int, name: str):
+        e = get(sid)
+        try:
+            col, row = name.replace(".png", "").split("_")
+            return Response(stage_tiles(e, which).tile_png(int(level), int(col), int(row)),
+                            media_type="image/png", headers={"Cache-Control": "no-store"})
+        except (ValueError, KeyError):
+            raise HTTPException(404, "no such tile")
+
+    @app.get("/app/api/{sid}/straighten/found_lines")
+    def sg_found_lines(sid: str, which: str = "grid"):
+        """Detected printed-grid segments in the coordinates of that stage image."""
+        e = get(sid); st = sg_state(e)
+        if not st:
+            raise HTTPException(404, "no guides")
+        which = {"before": "grid", "after": "straightened"}.get(which, which)
+        if which not in ("grid", "straightened", "evened"):
+            raise HTTPException(400, "which must be grid, straightened or evened")
+        cache = getattr(e, "sg_found_lines", None)
+        if cache is None:
+            e.sg_found_lines = cache = {}
+        if which in cache:
+            return cache[which]
+        lat = Lattice.from_dict(st["lattice"])
+        if which == "grid":
+            raw = raw_ink(e)
+            g = _resize_grey(sg.as_grey(raw))
+            lat_s = _scaled_lat(lat, raw.shape[:2], g.shape[:2]) if g.shape[:2] != raw.shape[:2] else lat
+            lines = sg.found_lines(g, lat_s)
+        elif which == "straightened":
+            warped = getattr(e, "sg_warped", None)
+            if warped is None:
+                e.sg_warped = _warp_stage(e, lat)
+                warped = e.sg_warped
+            lines = sg.found_lines(warped, None)
+        else:
+            if not st.get("applied"):
+                raise HTTPException(404, "straighten the scan first")
+            even = np.asarray(e.base.ink)
+            # found_lines in the evened tile image's coordinates (full working sheet)
+            g = sg.as_grey(even)
+            lines = sg.found_lines(g, None)
+        cache[which] = lines
+        return lines
+
+    @app.get("/app/api/{sid}/straighten/preview.png")
+    def sg_preview(sid: str, which: str = "before", h: int = 1400, window: str = "log"):
+        """Small overview of one straightening stage.
+        which: original | grid (alias: before) | straightened | after (warp with guides) |
+        evened | grid_removed. evened and grid_removed need the scan already straightened.
+        window: log (default; zoomed lower log) or full (whole sheet)."""
+        e = get(sid); st = sg_state(e)
+        if not st:
+            raise HTTPException(404, "no guides")
+        import cv2
+        lat = Lattice.from_dict(st["lattice"]); ink = raw_ink(e); h = int(np.clip(h, 200, 4000))
+        which = {"before": "grid", "after": "after"}.get(which, which)
+        window = "full" if str(window).lower() == "full" else "log"
+        box_e, box_w, box_r = _sg_stage_boxes(e, st, lat, ink, window)
+        if which == "original":
+            img = sg.preview_sheet(ink, height=h, box=box_r)
+        elif which == "grid":
+            img = sg.preview_found_grid(ink, height=h, box=box_r, lat=lat, nodes=True)
+        elif which == "after":
+            img = sg.preview_warped(ink, lat, height=h, box=box_w, guides=True)
+        elif which == "straightened":
+            img = sg.preview_warped(ink, lat, height=h, box=box_w, guides=False, found_grid=True)
+        elif which == "evened":
+            if not st.get("applied"):
+                raise HTTPException(404, "straighten the scan first")
+            img = sg.preview_evened(np.asarray(e.base.ink, bool), st.get("even_info") or {}, height=h, box=box_e)
+        elif which == "grid_removed":
+            if not st.get("applied") or (e.app.get("color") or {}).get("is_color"):
+                raise HTTPException(404, "grid-removed view is for a straightened black-and-white scan")
+            full = grid_removed_tiles(e)._full
+            img = sg.preview_sheet(full, height=h, box=box_e)
+        else:
+            raise HTTPException(400, "which must be original, grid, straightened, evened, grid_removed, before or after")
+        ok, buf = cv2.imencode(".png", img[:, :, ::-1])
+        return Response(buf.tobytes(), media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    @app.post("/app/api/{sid}/straighten/apply")
+    def sg_apply(sid: str, body: dict = Body(default={})):
+        """Straighten the scan with the guides and analyse it again (tracks, depth, curves).
+        {even_depth?}: also space the depth lines evenly (on by default)."""
+        e = get(sid); need_raw_view(e); st = sg_state(e)
+        if not st:
+            raise HTTPException(400, "no guides yet")
+        st["even_depth"] = bool((body or {}).get("even_depth", True))
+        b = dict(e.app["body"]); scan = resolve(b.get("scan")); rot = float(e.app.get("rotate", 0.0))
+        keep = dict(st); before = raw_ink(e) if app.state.save_fixes else None
+
+        def work(j):
+            n = build_entry(scan, e.base.las_path, b, j, sid=sid, rotate=rot, straight=keep)
+            sessions[sid] = n
+            if before is not None:
+                try:
+                    from pylogdigitizer.scan_io import load_ink
+                    d = sm.save_straighten_pair(root, before, load_ink(n.app["color"]["source"]), keep["lattice"],
+                                                dict(scan=Path(scan).name, auto=keep.get("auto"), summary=keep.get("summary")))
+                    n.app["straighten"]["saved"] = _display_path(d, root)
+                except Exception as ex:          # training data is a side product: never blocks the step
+                    n.base.errors["training"] = f"straightening pair not saved: {ex}"
+            return dict(sid=sid)
+        return job(e, "Straighten", work)
+
+    @app.post("/app/api/{sid}/straighten/off")
+    def sg_off(sid: str, body: dict = Body(default={})):
+        """{keep?}: back to the scan as loaded. ``keep`` = true keeps the guides to edit them again."""
+        e = get(sid); st = sg_state(e)
+        keep = bool((body or {}).get("keep")) and st is not None
+        if not (st or {}).get("applied"):
+            e.app["straighten"] = dict(st, applied=False) if keep else None
+            return sg_public(e)
+        b = dict(e.app["body"]); scan = resolve(b.get("scan")); rot = float(e.app.get("rotate", 0.0))
+
+        def work(j):
+            n = build_entry(scan, e.base.las_path, b, j, sid=sid, rotate=rot)
+            n.app["straighten"] = dict(st, applied=False) if keep else None
+            sessions[sid] = n
+            return dict(sid=sid)
+        return job(e, "Remove straightening", work)
+
+    # ---------------- 0.5.0 segmenter models: pick, save fixes as training data, train
+    def model_info() -> dict:
+        has = lambda m: importlib.util.find_spec(m) is not None
+        ok = has("torch") and has("onnx")
+        ms = [dict(m, path=_display_path(m["path"], root)) for m in sm.list_models(root)]
+        return _clean(dict(models=ms,
+                           active=app.state.seg_model, save_fixes=bool(app.state.save_fixes), data=sm.data_summary(root),
+                           data_dir=_display_path(sm.data_dir(root), root),
+                           train=dict(ok=ok, hint=None if ok else "training needs: pip install torch onnx")))
+
+    @app.get("/app/api/models")
+    def models_get():
+        return model_info()
+
+    @app.post("/app/api/models/select")
+    def models_select(body: dict = Body(...)):
+        name = str(body.get("name") or sm.BASE)
+        try:
+            sm.model_path(root, name)
+        except FileNotFoundError as ex:
+            raise HTTPException(404, str(ex))
+        app.state.seg_model = name
+        return model_info()
+
+    @app.post("/app/api/models/save_fixes")
+    def models_save_fixes(body: dict = Body(...)):
+        app.state.save_fixes = bool(body.get("on", True))
+        return model_info()
+
+    @app.post("/app/api/models/train")
+    def models_train(body: dict = Body(...)):
+        """{name, base?, from_scratch?, steps?}: train a new model in the background (never over the base model)."""
+        info = model_info()
+        if not info["train"]["ok"]:
+            raise HTTPException(400, info["train"]["hint"])
+        name = str(body.get("name") or "").strip()
+        if not name:
+            raise HTTPException(400, "give the new model a name")
+        base = str(body.get("base") or app.state.seg_model or sm.BASE); scratch = bool(body.get("from_scratch"))
+        steps = int(body["steps"]) if body.get("steps") else None
+        try:
+            sm.new_model_dir(root, name).rmdir()       # name check now; the folder is made again by the job
+        except (ValueError, OSError) as ex:
+            raise HTTPException(400, str(ex))
+
+        def work(j):
+            from pylogdigitizer.seg_models.train import train_model
+            return train_model(root, name, base=base, from_scratch=scratch, steps=steps, progress=j.progress)
+        return job(None, f"Train {name}", work)
+
+    def has_fixes(s) -> bool:
+        return s is not None and s.T is not None and bool(s.anchors or s.strokes or s.decisions or getattr(s, "nodes", None)
+                                                         or getattr(s, "circles", None))
+
+    @app.post("/app/api/{sid}/training/save")
+    def training_save(sid: str, body: dict = Body(default={})):
+        """Save every fixed curve of this scan as a training sample ({all: true}: every traced curve)."""
+        e = get(sid)
+        if not app.state.save_fixes and not (body or {}).get("force"):
+            return dict(saved=0, off=True)
+        from pylogdigitizer.scan_segmenter import label_scan
+        allc = bool((body or {}).get("all")); out = []
+        names = {c["id"]: c.get("name") for c in getattr(e, "curves", [])}
+        for c in getattr(e, "curves", []):
+            s = c.get("s")
+            if not (has_fixes(s) or (allc and s is not None and s.T is not None)) or s.pan is None:
+                continue
+            with e.lock:
+                pan = np.asarray(s.pan, bool); r0 = s.section["rows"][0]
+                try:
+                    R = s.result(); depth, value = R["depth"], R["value"]
+                except Exception:
+                    R = dict(rows=s.T["rows"], x_panel=s.T["x"]); depth = value = np.full(len(s.T["rows"]), np.nan)
+                rows = np.asarray(R["rows"], float) - r0; xs = np.asarray(R["x_panel"], float)
+            try:
+                labels = label_scan(pan, seg_path())
+            except Exception:
+                labels = None
+            tags = c.get("tags") or {}
+            lab = sm.label_from_fix(pan, labels, rows, xs)
+            meta = dict(well=e.base.well, scan=e.app.get("scan_stem"), curve=c.get("name"), track=c.get("track"),
+                        crop=dict(rows=list(s.section["rows"]), width=int(s.width)), line_style=tags.get("line_style", ""),
+                        overlaps=[names.get(o, o) for o in tags.get("overlaps", [])], model=app.state.seg_model,
+                        straightened=bool((e.app.get("straighten") or {}).get("applied")), source="app",
+                        n_pins=len(s.anchors), n_guides=len(s.strokes))
+            d = sm.save_sample(root, pan, lab, dict(row=rows, x=xs, depth_ft=depth, value=value), meta)
+            out.append(_display_path(d, root))
+        return dict(saved=len(out), folders=out, data=sm.data_summary(root))
+
+    @app.post("/app/api/{sid}/curves/{cid}/tags")
+    def curve_tags(sid: str, cid: str, body: dict = Body(...)):
+        """{line_style: solid | dashed | dotted | "", overlaps: [curve ids]}: saved with the training data."""
+        e = get(sid); c = next((c for c in getattr(e, "curves", []) if c["id"] == cid), None)
+        if c is None:
+            raise HTTPException(404, f"unknown curve {cid}")
+        ls = str(body.get("line_style") or "")
+        if ls not in sm.LINE_STYLES:
+            raise HTTPException(400, "line_style must be solid, dashed or dotted")
+        ids = {x["id"] for x in e.curves}
+        ov = [o for o in (body.get("overlaps") or []) if o in ids and o != cid]
+        c["tags"] = dict(line_style=ls, overlaps=ov)
+        return curve_public(c)
 
     # ---------------- curves: list, select, edit the side panel, layers
     @app.get("/app/api/{sid}/curves")
@@ -745,8 +1364,9 @@ def install(app, root: Path, runner) -> None:
 
     @app.post("/app/api/{sid}/curves/{cid}")
     def curves_edit(sid: str, cid: str, body: dict = Body(...)):
-        """{name?, unit?, left, right, type, backup: [l, r] | null, wrap_side?}: the side panel.
-        Values are re-mapped at once (no re-trace)."""
+        """{name?, unit?, left, right, type, backup: [l, r] | null, wrap_side?, scale_frac?: [lo, hi] | null}:
+        the side panel. Scale values are re-mapped at once; a column window (``scale_frac``) is
+        stored here and applied on the next trace."""
         e = get(sid)
         c = next((c for c in e.curves if c["id"] == cid), None)
         if c is None:
@@ -764,6 +1384,11 @@ def install(app, root: Path, runner) -> None:
         with e.lock:
             push_undo(e, f"curve {c['name']}")          # snapshot under the lock: never a half-done trace
             s.set_scale(l, r, typ, backup=bk, wrap_side=body.get("wrap_side") or s.scale.get("wrap_side") or "right")
+            if "scale_frac" in body:
+                from pylogdigitizer.workflows import _norm_scale_frac
+                fr = _norm_scale_frac(body.get("scale_frac"))
+                c["scale_frac"] = fr
+                s.scale["frac"] = fr
             if body.get("name"):
                 c["name"] = s.curve = str(body["name"]).strip()
                 if s.las_path:
@@ -786,7 +1411,8 @@ def install(app, root: Path, runner) -> None:
                 if s.T is None:
                     continue
                 ov = s.overlay(max_points=2500)
-                out.append(dict(id=c["id"], name=c["name"], color=c["color"], trace=[[r, x] for r, x, *_ in ov["trace"]]))
+                out.append(dict(id=c["id"], name=c["name"], color=c["color"], trace=[[r, x] for r, x, *_ in ov["trace"]],
+                                path=ov.get("path") or [], anchors=ov.get("anchors_ink") or []))
             return _clean(dict(traces=out, active=e.active))
 
     @app.get("/app/api/{sid}/logs")
@@ -823,6 +1449,8 @@ def install(app, root: Path, runner) -> None:
                 if s.T is not None:
                     ov = s.overlay(max_points=20000)
                     for r, x, *_ in ov["trace"]:
+                        if not (np.isfinite(r) and np.isfinite(x)):
+                            continue
                         rr, xx = int(r), int(x)
                         m[max(0, rr - 2):rr + 3, max(0, xx - 2):xx + 3] = True
             else:
@@ -830,6 +1458,61 @@ def install(app, root: Path, runner) -> None:
                 m = curve_mask(ID, c)
             e.hl = (e.active, MaskPyramid(m))
         return e.hl[1]
+
+    def grid_removed_ink(e: _Entry):
+        """Sheet ink after the printed grid is cleared on each detected track panel.
+
+        Same ``remove_straight_grid`` call and track bounds the tracer uses; areas
+        outside the tracks are left as they are. Falls back to the whole sheet when
+        no tracks were found.
+        """
+        from pylogdigitizer.separation import remove_straight_grid, remove_straight_grid_on_tracks
+        ink = np.asarray(e.base.ink, bool)
+        L = e.base.L
+        if L is not None and getattr(L, "track_names", None):
+            from pylogdigitizer.curve_identify import track_ranges
+            tr = track_ranges(L)
+            if tr:
+                rows = None
+                secs = getattr(e.base, "depth_sections", None) or []
+                bands = [(s.get("row0"), s.get("row1")) for s in secs]
+                bands = [(a, b) for a, b in bands if a is not None and b is not None]
+                if bands:
+                    rows = bands
+                return remove_straight_grid_on_tracks(ink, tr.values(), rows=rows)
+        return remove_straight_grid(ink)
+
+    def grid_removed_tiles(e: _Entry):
+        """Lazily build a Deep Zoom pyramid of the scan after printed-grid removal."""
+        tiles = getattr(e, "grid_tiles", None)
+        if tiles is None:
+            e.grid_tiles = TilePyramid(grid_removed_ink(e))
+            e.grid_tiles.level(max(0, e.grid_tiles.max_level - 6))
+            tiles = e.grid_tiles
+        return tiles
+
+    @app.get("/app/api/{sid}/grid_removed.dzi")
+    def grid_removed_dzi(sid: str):
+        from fastapi.responses import Response
+        e = get(sid)
+        if not (e.app.get("straighten") or {}).get("applied") or (e.app.get("color") or {}).get("is_color"):
+            raise HTTPException(404, "grid-removed view is for a straightened black-and-white scan")
+        with e.lock:
+            return Response(grid_removed_tiles(e).dzi_xml(), media_type="application/xml")
+
+    @app.get("/app/api/{sid}/grid_removed_files/{level}/{name}")
+    def grid_removed_tile(sid: str, level: int, name: str):
+        from fastapi.responses import Response
+        e = get(sid)
+        if not (e.app.get("straighten") or {}).get("applied") or (e.app.get("color") or {}).get("is_color"):
+            raise HTTPException(404, "grid-removed view is for a straightened black-and-white scan")
+        c, r = name.split(".")[0].split("_")
+        try:
+            with e.lock:
+                return Response(grid_removed_tiles(e).tile_png(level, int(c), int(r)), media_type="image/png",
+                                headers={"Cache-Control": "max-age=3600"})
+        except KeyError:
+            raise HTTPException(404, "no tile")
 
     @app.get("/app/api/{sid}/highlight/{cid}.dzi")
     def highlight_dzi(sid: str, cid: str):
@@ -987,10 +1670,14 @@ def install(app, root: Path, runner) -> None:
             return dict(available=False, height=e.s.shape[0], width=e.s.shape[1])
         nb = len(L.skew_deg); H = L.ink.shape[0]
         vals = e.app.get("label_values")
+        fixed = _label_depths(e.s, [l["row"] for l in L.labels])
+        E = np.asarray(L.edges, float)
+        if (e.app.get("straighten") or {}).get("applied"):      # straightened scan: edges are straight lines
+            E = np.broadcast_to(np.median(E, axis=0), E.shape)    # (a stray block, e.g. at the header, no longer bends them)
         return _clean(dict(available=True, width=L.ink.shape[1], height=H, probe_row=L.probe_row, label_mode=L.label_mode,
                            skew=[[(i + 0.5) * H / nb, float(a)] for i, a in enumerate(L.skew_deg)],
-                           edges={n: [[float(r), float(x)] for r, x in zip(L.centers, L.edges[:, j])] for j, n in enumerate(L.edge_names)},
-                           labels=[[float(l["row"]), (vals[i] if vals and i < len(vals) else None)] for i, l in enumerate(L.labels)],
+                           edges={n: [[float(r), float(x)] for r, x in zip(L.centers, E[:, j])] for j, n in enumerate(L.edge_names)},
+                           labels=[[float(l["row"]), (vals[i] if vals and i < len(vals) else None), fixed[i]] for i, l in enumerate(L.labels)],
                            timings=L.timings, tracks=e.s.tracks()))
 
     # ---------------- step 3: section (job: re-traces so step 7 opens with a trace)
@@ -1123,22 +1810,59 @@ def install(app, root: Path, runner) -> None:
             return dict(n=len(e.app["header_rows"]))
         return job(e, "Header OCR", work)
 
+
+    def retrace_by_track(curves, j=None, n0: int = 0, N: int = 1, label: str = "re-tracing") -> None:
+        """Re-trace curve sessions after a depth or track change.
+
+        Two or more style (or colour) curves on one track are traced together by
+        line, the same as on first identify: a per-curve auto_trace would jump
+        between neighbouring inks. A lone curve is traced on its own.
+        """
+        from collections import defaultdict
+        from pylogdigitizer.workflows import trace_by_lines
+        groups, singles = defaultdict(list), []
+        for c in curves:
+            cs = c.get("s")
+            if cs is None or getattr(cs, "pan", None) is None:
+                continue
+            kind = c.get("kind") or ""
+            tr = c.get("track")
+            if tr and (kind == "style" or str(kind).startswith("color")):
+                groups[tr].append(c)
+            else:
+                singles.append(c)
+        k = n0
+        for tr, grp in groups.items():
+            if len(grp) > 1:
+                if j is not None:
+                    j.progress(k, N, f"{label} the {len(grp)} curves of {tr} by line")
+                trace_by_lines(grp)
+                k += len(grp)
+            else:
+                singles.extend(grp)
+        for c in singles:
+            if j is not None:
+                j.progress(k, N, f"{label} {c.get('name')}")
+            c["s"].auto_trace()
+            k += 1
+
     def propagate_depth(e: _Entry, j, n0: int, N: int) -> None:
         """Give every curve session the depth anchors of the loaded scan, then re-cut and re-trace it."""
         b = e.base
+        ready = []
         for k, c in enumerate(getattr(e, "curves", [])):
             cs = c["s"]
             if cs is b or not b.depth_anchors:
                 continue
-            j.progress(n0 + k, N, f"re-tracing {c['name']} with the new depth scale")
+            j.progress(n0 + k, N, f"updating depth on {c['name']}")
             cs.set_depth_anchors(b.depth_anchors)
             sec = cs.section
             if sec is not None and sec["kind"] == "box":
                 cs.set_section(box=(sec["x0"], sec["x1"]), rows=tuple(sec["rows"]))
             elif sec is not None:
                 cs.set_section(track=sec["track"])
-            if cs.pan is not None:
-                cs.auto_trace()
+            ready.append(c)
+        retrace_by_track(ready, j, n0, N)
 
     # ---------------- step 5a: which log section (only when the sheet holds several and the header does not say)
     @app.post("/app/api/{sid}/depth_section")
@@ -1211,7 +1935,8 @@ def install(app, root: Path, runner) -> None:
             for k, cs in enumerate(same):
                 j.progress(k, len(same), "re-cutting the track")
                 cs.adjust_track_edges(float(body.get("left_dx", 0)), float(body.get("right_dx", 0)))
-                cs.auto_trace()
+            grp = [c for c in e.curves if c["s"] in same]
+            retrace_by_track(grp, j, 0, max(1, len(grp)), label="re-tracing")
             e.hl = None
             return dict(ok=True)
         return job(e, "Track edges", work)
@@ -1395,6 +2120,80 @@ def install(app, root: Path, runner) -> None:
         """{row, x}: the trace must pass here (click on the real curve where the trace is wrong)."""
         e = get(sid)
         return guided(e, "pin", lambda s: s.pin(float(body["row"]), float(body["x"]), snap=bool(body.get("snap", True))))
+
+    @app.post("/app/api/{sid}/fix/mark")
+    def fix_mark(sid: str, body: dict = Body(...)):
+        """{rows: [r0, r1], kind: wrapped_right | wrapped_left | no_curve}: mark a depth range by hand."""
+        e = get(sid); a, b = (float(v) for v in body["rows"])
+        return guided(e, "mark " + str(body.get("kind", "")).replace("_", " "), lambda s: s.mark_rows(a, b, str(body["kind"])))
+
+    @app.post("/app/api/{sid}/fix/mark/clear")
+    def fix_mark_clear(sid: str):
+        e = get(sid)
+        return guided(e, "clear marks", lambda s: s.clear_marks())
+
+    def _present_payload(s):
+        return dict(ok=True, intervals=[list(a) for a in s.present_intervals],
+                    user=bool(s.present_intervals_user),
+                    print_blocks=[list(a) for a in s.print_blocks])
+
+    @app.get("/app/api/{sid}/present")
+    def present_get(sid: str):
+        """Detected or user-edited present bands (sheet rows) and printed-text / header blocks."""
+        e = get(sid)
+        return _present_payload(e.s)
+
+    @app.post("/app/api/{sid}/present")
+    def present_set(sid: str, body: dict = Body(default={})):
+        """{intervals: [[r0, r1], ...]}: use these present bands and retrace each independently."""
+        e = get(sid); ivs = body.get("intervals") or []
+        push_undo(e, "edit present intervals")
+        def work(j):
+            j.progress(0, 1, "trace present intervals")
+            e.s.set_present_intervals(ivs, user=True)
+            return _present_payload(e.s)
+        return job(e, "Trace present intervals", work)
+
+    @app.post("/app/api/{sid}/present/split")
+    def present_split(sid: str, body: dict = Body(...)):
+        """{row}: split the present band that contains this sheet row, then retrace each piece."""
+        e = get(sid); push_undo(e, "split present interval")
+        def work(j):
+            j.progress(0, 1, "split and retrace")
+            e.s.split_present_interval(float(body["row"]))
+            return _present_payload(e.s)
+        return job(e, "Split present interval", work)
+
+    @app.post("/app/api/{sid}/present/merge")
+    def present_merge(sid: str, body: dict = Body(...)):
+        """{row}: merge the two present bands on either side of this gap, then retrace."""
+        e = get(sid); push_undo(e, "merge present intervals")
+        def work(j):
+            j.progress(0, 1, "merge and retrace")
+            e.s.merge_present_at(float(body["row"]))
+            return _present_payload(e.s)
+        return job(e, "Merge present intervals", work)
+
+    @app.post("/app/api/{sid}/present/gap")
+    def present_gap(sid: str, body: dict = Body(...)):
+        """{rows: [r0, r1]}: mark this stretch as no-curve, then retrace the remaining bands."""
+        e = get(sid); a, b = (float(v) for v in body["rows"])
+        push_undo(e, "mark no-curve gap")
+        def work(j):
+            j.progress(0, 1, "gap and retrace")
+            e.s.punch_present_gap(a, b)
+            return _present_payload(e.s)
+        return job(e, "Mark no-curve gap", work)
+
+    @app.post("/app/api/{sid}/present/redetect")
+    def present_redetect(sid: str):
+        """Clear user band edits, detect present intervals from the scan again, and retrace."""
+        e = get(sid); push_undo(e, "re-detect present intervals")
+        def work(j):
+            j.progress(0, 1, "re-detect and retrace")
+            e.s.redetect_present_intervals()
+            return _present_payload(e.s)
+        return job(e, "Re-detect present intervals", work)
 
     @app.post("/app/api/{sid}/fix/move")
     def fix_move(sid: str, body: dict = Body(...)):

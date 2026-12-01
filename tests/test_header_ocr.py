@@ -19,8 +19,16 @@ EX = ROOT / "example_data" / "USA_A_16_15-055-20536" / "4342_crop_3260-4770.tif"
     ("C0MPENSATED NEUTR0N P0ROSITY", "NPHI"), ("NPHl", "NPHI"),
     ("COMPENSATED FORMATION DENSITY POROSITY", "DPHI"), ("INTERVAL TRANSIT TIME", "DT"), ("DT", "DT"),
     ("AC", "DT"), ("SONIC", "DT"), ("ILD", "ILD"), ("DEEP INDUCTION", "ILD"), ("ILM", "ILM"), ("LLD", "LLD"),
-    ("LLS", "LLS"), ("SFL", "SFL"), ("MSFL", "MSFL"), ("RES", "RES"), ("RESISTIVITY OHMS M2/M", "RES"),
+    ("LLS", "LLS"), ("SFL", "SFL"), ("LL8", "SFL"), ("LL3", "SFL"), ("MSFL", "MSFL"), ("RES", "RES"), ("RESISTIVITY OHMS M2/M", "RES"),
     ("PE", "PE"), ("PHOTOELECTRIC FACTOR", "PE"), ("MEDIUM INDUCTION LOG", "ILM"),
+    ("SN", "SN"), ("SHORT NORMAL", "SN"), ("AMPLIFIED SHORT NORMAL", "SN"), ("NORMAL AM 16\"", "SN"),
+    ("NORMAL AM 16", "SN"), ("R16", "SN"), ("RESS", "SN"), ("RSN", "SN"), ("N16", "SN"),
+    ("NORMAL", "SN"), ("NORM", "SN"), ("NORMAL AM 18\"", "SN"),   # 18" next to NORMAL: not a standard spacing; default SN
+    ("LN", "LN"), ("LONG NORMAL", "LN"), ("NORMAL AM 64\"", "LN"), ("R64", "LN"), ("RESD", "LN"),
+    ("RLN", "LN"), ("N64", "LN"), ("NORMAL AM 64", "LN"),
+    ("RLAT", "RLAT"), ("LATERAL", "RLAT"), ("LAT", "RLAT"), ("LT", "RLAT"), ("R18", "RLAT"),
+    ("LATERAL OA 13'10\"", "RLAT"), ("LATERAL AO 18'8\"", "RLAT"), ("OA 13'10\"", "RLAT"),
+    ("DEEP LATEROLOG", "LLD"), ("LATEROLOG SHALLOW", "LLS"), ("DEEP INDUCTION", "ILD"),
 ])
 def test_lookup_mnemonic(text, want):
     assert ho.lookup_mnemonic(text) == want
@@ -178,3 +186,44 @@ def test_word_edits_refit_scale_and_save(tmp_path):
     assert names == ["s_0000.png"] and (tmp_path / "labels.tsv").read_text().split("\t")[1] == "200"
     with pytest.raises(IndexError):
         ho.apply_word_edits(h, "track1", [dict(i=9, text="x")])
+
+
+def test_aliases_are_unique_and_es_not_ild():
+    """Each alias belongs to one output mnemonic; NORMAL/LATERAL never resolve to ILD; RESD is LN."""
+    from pylogdigitizer.header_ocr.mnemonics import CURVES
+    seen = {}
+    for m, d in CURVES.items():
+        for a in d["aliases"]:
+            assert a not in seen, f"{a} listed under both {seen[a]} and {m}"
+            seen[a] = m
+    assert seen["RESS"] == "SN" and seen["RESD"] == "LN" and seen["R18"] == "RLAT"
+    assert ho.lookup_mnemonic("NORMAL") != "ILD" and ho.lookup_mnemonic("LATERAL") != "ILD"
+    assert ho.lookup_mnemonic("RESD") == "LN" and ho.lookup_mnemonic("RESS") == "SN"
+    assert ho.lookup_mnemonic("18") is None          # bare 18 is not the 18'8" lateral
+
+
+def test_es_spacing_and_extra_aliases():
+    assert ho.lookup_mnemonic("NORMAL AM 10\"") == "SN"
+    assert ho.lookup_mnemonic("NORMAL 40\"") == "LN"
+    assert ho.lookup_mnemonic("LONG NORMAL AM 16\"") == "LN"    # the words win over the number
+    assert ho.lookup_mnemonic("INDUCTION") == "RES"
+    assert ho.lookup_mnemonic("RESISTIVITY") == "RES"
+    assert ho.lookup_mnemonic("FOO CURVE", extra_aliases={"FOO CURVE": "GR"}) == "GR"
+    ho.register_aliases({"MYLAT": "RLAT"})
+    try:
+        assert ho.lookup_mnemonic("MYLAT") == "RLAT"
+    finally:
+        ho.register_aliases(clear=True)
+    assert ho.lookup_mnemonic("MYLAT") is None
+
+
+def test_propose_curves_splits_es_normals_and_lateral():
+    words = [_w("NORMAL", 120, 80), _w("AM", 220, 80), _w("16\"", 280, 80),
+             _w("LONG", 120, 140), _w("NORMAL", 200, 140), _w("AM", 300, 140), _w("64\"", 360, 140),
+             _w("LATERAL", 120, 200), _w("OA", 240, 200), _w("13'10\"", 300, 200),
+             _w("0.2", 102, 280), _w("20", 500, 280), _w("200", 800, 280), _w("2000", 1100, 280)]
+    ps = {p["mnemonic"]["value"]: p for p in ho.propose_curves(words, 100, 1300, "log", track="track2")}
+    assert set(ps) == {"SN", "LN", "RLAT"}
+    for p in ps.values():
+        assert p["scale_type"]["value"] == "log"
+        assert p["unit"]["value"] == "OHMM"

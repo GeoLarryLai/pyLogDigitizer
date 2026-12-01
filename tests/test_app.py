@@ -43,7 +43,7 @@ def wait(c, r):
 @pytest.fixture(scope="module")
 def app_sid(project):
     from pylogdigitizer.app import create_app
-    app = create_app(str(project)); app.state.testing = True
+    app = create_app(str(project)); app.state.testing = True; app.state.auto_straighten = False   # these scans are drawn straight
     c = TestClient(app, base_url="http://127.0.0.1")
     info = c.get("/app/api/info").json()
     assert info["catalog"][0]["scan"] == "example_data/SYN_1/syn.tif"
@@ -179,7 +179,8 @@ def test_equivalence_with_notebook_line_styles(tmp_path):
     from pylogdigitizer.header_ocr import propose_header
     from pylogdigitizer.curve_ink import save_ink_tif
     from pylogdigitizer.las_export import resample, read_las
-    c = TestClient(create_app(str(ROOT)), base_url="http://127.0.0.1")
+    app = create_app(str(ROOT)); app.state.auto_straighten = False   # same scan as the notebook path (as loaded)
+    c = TestClient(app, base_url="http://127.0.0.1")
     cat = [x for x in c.get("/app/api/info").json()["catalog"] if x["scan"].endswith("USA_A_16_15-055-20536/4342_crop_3260-4770.tif") and x["curve"] == "GR"][0]
     j = wait(c, c.post("/app/api/open", json=cat)); assert j["state"] == "done", j; sid = j["result"]["sid"]
     cur = c.get(f"/app/api/{sid}/curves").json()
@@ -201,7 +202,7 @@ def test_equivalence_with_notebook_line_styles(tmp_path):
     if st.get("wrap_side"):
         cv["wrap_side"] = st["wrap_side"]
     gs = open_color_curve(tif, cv, cat["well"], ci.trace_preset(ID), x_range=ID["tracks"][g_["track"]],
-                          first_depth=st["first_depth"])
+                          first_depth=st["first_depth"], las_path=(ROOT / cat["las"]) if cat.get("las") else None)
     g, v = resample(*color_curve_values(gs), 0.5)
     csv = np.loadtxt(tmp_path / "USA_A_16_4342_crop_3260-4770_GR.csv", delimiter=",", skiprows=1)
     assert np.array_equal(csv[:, 0], g) and np.array_equal(csv[:, 1], v, equal_nan=True)
@@ -487,7 +488,7 @@ def test_curve_layers_reference_and_step(app_sid, tmp_path):
 
 def test_rotate_rebuilds_session(project):
     from pylogdigitizer.app import create_app
-    app = create_app(str(project)); app.state.testing = True
+    app = create_app(str(project)); app.state.testing = True; app.state.auto_straighten = False   # these scans are drawn straight
     c = TestClient(app, base_url="http://127.0.0.1")
     j = wait(c, c.post("/app/api/open", json=dict(scan="example_data/SYN_1/syn.tif", well="SYN_1", curve="GR",
                                                   auto_layout=False, settings=dict(scale=[0, 150]))))
@@ -532,7 +533,7 @@ def test_core_api_sessions_still_editable(project):
     """Sessions opened through the mounted editor API (scripts/editor_selfcheck.py) have no app undo
     stack; editing them must not fail in the app's undo middleware."""
     from pylogdigitizer.app import create_app
-    app = create_app(str(project)); app.state.testing = True
+    app = create_app(str(project)); app.state.testing = True; app.state.auto_straighten = False   # these scans are drawn straight
     c = TestClient(app, base_url="http://127.0.0.1")
     st = c.post("/core/api/sessions", json=dict(scan="example_data/SYN_1/syn.tif", curve="GR", well="SYN_1",
                                                 las="example_data/SYN_1/syn.las", settings=dict(scale=[0, 150])))

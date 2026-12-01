@@ -325,7 +325,9 @@ def find_probe(ink: np.ndarray, block: int = 800, stride: int | None = None, con
         return cache[s]
     for s in range(0, max(1, h - (confirm + 2) * block), stride):
         tr = lay(s)
-        if tr and sum(same_layout(tr, lay(s + k * block)) for k in range(1, confirm + 2)) >= confirm:
+        # confirmed by ``confirm`` of the next confirm + 2 blocks: one curve crossing the depth column
+        # can hide a border for two blocks in a row
+        if tr and sum(same_layout(tr, lay(s + k * block)) for k in range(1, confirm + 3)) >= confirm:
             # refine upwards: the log body (and the first depth labels) may start above s;
             # single-block detections are noisy (curves hide grid lines), so allow one miss
             top, miss = s, 0

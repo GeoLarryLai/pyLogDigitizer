@@ -14,6 +14,12 @@ def main(argv: list[str] | None = None) -> int:
         s.add_argument("project", nargs="?", default=".", help="project folder (with example_data/, dataset_profiles/)")
         s.add_argument("--port", type=int, default=8765); s.add_argument("--open", action="store_true", help="open a browser tab")
     sub.add_parser("backend", help="report tracer backend")
+    s = sub.add_parser("train-segmenter", help="fine-tune the scan segmenter on your training data (needs torch + onnx)")
+    s.add_argument("project", help="project folder with training_data/segmenter/")
+    s.add_argument("--name", required=True, help="name of the new model (saved in models/segmenter/<name>/)")
+    s.add_argument("--base", default="base", help="model to fine-tune (default: the bundled base model)")
+    s.add_argument("--from-scratch", action="store_true", help="train a new model instead of fine-tuning")
+    s.add_argument("--steps", type=int, default=None, help="training steps (default 300, or 3000 from scratch)")
     a = ap.parse_args(argv)
     if a.cmd == "info":
         if a.path.lower().endswith(".las"):
@@ -28,6 +34,10 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd in ("editor", "serve"):
         from pylogdigitizer.web_editor import serve
         serve(a.project, a.port, a.open)
+    elif a.cmd == "train-segmenter":
+        from pylogdigitizer.seg_models.train import train_model
+        say = lambda i, n, msg: print(msg, flush=True)
+        print(json.dumps(train_model(a.project, a.name, base=a.base, from_scratch=a.from_scratch, steps=a.steps, progress=say), indent=1))
     elif a.cmd == "backend":
         from pylogdigitizer.curve_tracing import backend
         print(backend())

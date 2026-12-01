@@ -22,7 +22,7 @@ from pylogdigitizer import header_ocr as hdo
 from pylogdigitizer.track_grid_detection import LayoutError
 from pylogdigitizer.depth_calibration import CalibrationError
 
-__all__ = ["Layout", "analyze_layout", "calibrate_depth", "digitize_curve", "trace_to_values", "section_rows", "LayoutError", "CalibrationError", "SectionChoiceNeeded", "prepare_color_scan", "open_color_curve", "color_curve_values", "apply_auto_backup", "trace_wraps"]
+__all__ = ["Layout", "analyze_layout", "calibrate_depth", "digitize_curve", "trace_to_values", "section_rows", "LayoutError", "CalibrationError", "SectionChoiceNeeded", "prepare_color_scan", "open_color_curve", "color_curve_values", "apply_auto_backup", "trace_wraps", "trace_separately", "trace_by_lines"]
 
 
 @dataclass
@@ -165,6 +165,14 @@ def analyze_layout(path, x_range: tuple[int, int] | None = None, rows: tuple[int
         if len(lab) < 5:
             break
         L.sections.append((lab, mode, sc_))
+    for i, (lab, mode, sc_) in enumerate(L.sections):   # labels the lattice pick missed (upper / repeat sections)
+        if len(lab) < 3:
+            continue
+        sp = float(np.median(np.diff([l["row"] for l in lab])))
+        lo = probe if i == 0 else L.sections[i - 1][0][-1]["row"] + 0.5 * sp
+        hi = L.sections[i + 1][0][0]["row"] - 0.5 * sp if i + 1 < len(L.sections) else ink.shape[0]
+        L.sections[i] = (dc.extend_labels(dcol, lab, lo, hi), mode, sc_)
+    L.labels = L.sections[0][0]
     L.timings = dict(load_deskew_s=t2 - t0, follow_s=t3 - t2, labels_s=time.time() - t3)
     return L
 
@@ -193,7 +201,7 @@ def calibrate_depth(L: Layout, track: str = "track1", first_depth: float | None 
     panel = L.panel(track, (a0, a1))
     c, major = tgd.grid_rows(panel, 0.6)
     heavy = c[major] + a0
-    dm, anchors, res, info = dc.calibrate_labels(rows, heavy, values, first_depth, label_interval)
+    dm, anchors, res, info = dc.calibrate_labels(rows, heavy, values, first_depth, label_interval, line_rows=c + a0)
     checks = dc.validate_depth_map(dm, anchors, res, L.ink.shape[0] - L.probe_row, n_labels=len(rows)) if validate else {}
     checks.update(info)
     return dm, anchors, res, checks
@@ -214,7 +222,7 @@ def digitize_curve(path, track: str, scale: tuple[float, float], first_depth: fl
                    backup: tuple[float, float] | None = None, wrap_side: str = "right",
                    use_hatch: bool = True, label_interval: float | None = None, layout: Layout | None = None,
                    x_range=None, rows=None, scale_type: str = "linear", use_ocr: bool = True,
-                   section: int | None = None, grid_rectify: bool = False, **trace_kw) -> dict:
+                   section: int | None = None, grid_rectify: bool = False, skip_empty: bool = True, **trace_kw) -> dict:
     """Conventional end-to-end digitization of one curve.
 
     ``scale`` = (value at left edge, value at right edge) of ``track`` (reversed allowed, e.g. DT
@@ -225,7 +233,9 @@ def digitize_curve(path, track: str, scale: tuple[float, float], first_depth: fl
     excludes repeat sections. ``section``: which log section to use when the sheet holds more than
     one (e.g. a 2" and a 5" print); without it the one overlapping ``depth_range`` or clearly matching
     the header depths is used, otherwise :class:`SectionChoiceNeeded` lists the sections. Returns dict(depth, value, conf, layout, depth_map, anchors,
-    residuals, checks, trace, wraps, panel_rows, panel)."""
+    residuals, checks, trace, wraps, panel_rows, panel).
+    ``skip_empty``: find stretches where a curve is drawn and trace each one independently, leaving gaps and printed headers or legends as NaN (on by default).
+    A reference LAS is never used to find those intervals."""
     L = layout or analyze_layout(path, x_range=x_range, rows=rows)
     if track not in L.track_names:
         raise LayoutError(f"{track} not found; detected tracks: {L.track_names}")
@@ -273,12 +283,22 @@ def digitize_curve(path, track: str, scale: tuple[float, float], first_depth: fl
     tpan = pan if vec is None else vec["curve_ink"]
     if nc <= 1:
         trace_kw.pop("pick_margin", None)   # multi-curve only
-    if nc > 1:      # several curves in the track (e.g. GR + caliper): trace each, keep ``pick``
-        T = ct.trace_multi(tpan, r0, n_curves=nc, pick=pick, px_per_ft=dm.px_per_ft, **trace_kw)
+    if backup is not None and nc <= 1:      # a backup scale: the curve can wrap; follow it over the edge
+        trace_kw.setdefault("wrap", wrap_side)
+    def _trace(pan, row0, **kw):
+        if nc > 1:
+            return ct.trace_multi(pan, row0, n_curves=nc, pick=pick, **kw)
+        return ct.trace_track(pan, row0, **kw)
+    if skip_empty:
+        from pylogdigitizer.curve_presence import trace_skipping_gaps
+        T = trace_skipping_gaps(_trace, tpan, r0, px_per_ft=dm.px_per_ft, **trace_kw)
+        checks["present_intervals"] = T.get("present_intervals") or []
+        checks["presence"] = T.get("presence")
+    else:
+        T = _trace(tpan, r0, px_per_ft=dm.px_per_ft, **trace_kw)
+    if nc > 1 and T.get("candidates") is not None:
         checks["curves_traced"] = len(T["candidates"]); checks["curve_picked"] = T["picked"]
         checks["curve_scores"] = [round(float(t["score"]), 3) for t in T["candidates"]]
-    else:
-        T = ct.trace_track(tpan, r0, px_per_ft=dm.px_per_ft, **trace_kw)
     if vec is not None and vmode not in ("v1", "v2_nochain"):
         T = vz.apply_chains(T, vec, pan.shape, n_curves=nc)
         checks["vector_fallback_rows"] = int(T.get("vector_fallback", 0))
@@ -308,7 +328,16 @@ def digitize_curve(path, track: str, scale: tuple[float, float], first_depth: fl
             T = at.apply_identity(T, cink)
         checks["seg_curve_frac"] = round(float((cp > 0.5).mean()), 4)
         checks["appearance_s"] = round(_t.time() - t0, 1)
-    v, wr = trace_to_values(pan, T, width, scale, scale_type, backup, wrap_side, use_hatch)
+    trace_kw.setdefault("reseed_edge_wraps", True)
+    if trace_kw.get("reseed_edge_wraps", True) and T.get("wrapped") is not None:
+        w = trace_kw.get("wrap") if trace_kw.get("wrap") in ("right", "left") else wrap_side
+        if w in ("right", "left"):
+            T = ct.reseed_opposite_edge_wraps(T, tpan if tpan is not None else pan, w, px_per_ft=dm.px_per_ft)
+    v, wr = trace_to_values(pan, T, width, scale, scale_type, backup, wrap_side, use_hatch, also_detect=True)
+    if skip_empty and T.get("null") is not None:
+        n = min(len(v), len(T["null"]))
+        v = np.asarray(v, float).copy()
+        v[:n] = np.where(np.asarray(T["null"])[:n], np.nan, v[:n])
     iw = []
     if amode == "model" and backup is not None:   # explicit wrap transition onto the backup curve
         mk = sc.log_scale if scale_type == "log" else sc.linear_scale
@@ -371,13 +400,54 @@ class SectionChoiceNeeded(CalibrationError):
                          "or depth_range=(top, base). In the app, click the section on the scan.")
 
 
+def las_depth_range(las_path, curve: str | None = None) -> tuple[float, float] | None:
+    """Finite depth span of a reference LAS (one curve, or the whole file)."""
+    from pylogdigitizer.las_export import read_las
+    df = read_las(las_path).df()
+    if curve and curve in df.columns:
+        s = df[curve].dropna()
+        s = s[s > -999]
+        d = s.index.values.astype(float) if len(s) else np.array([])
+    else:
+        d = df.index.values.astype(float)
+    d = d[np.isfinite(d)]
+    if not len(d):
+        return None
+    return float(np.min(d)), float(np.max(d))
+
+
 def _section_list(cands) -> list[dict]:
     out = []
     for i, Li, cal in cands:
         lo, hi = section_rows(Li, cal[1], cal[3])
+        anc = cal[1] or []
+        ads = [float(d) for _, d in anc] or [float(cal[0](lo)), float(cal[0](hi))]
         out.append(dict(index=i, top=round(float(cal[0](lo)), 1), base=round(float(cal[0](hi)), 1),
-                        row0=float(lo), row1=float(hi), px_per_ft=round(float(cal[0].px_per_ft), 2)))
+                        row0=float(lo), row1=float(hi), px_per_ft=round(float(cal[0].px_per_ft), 2),
+                        anchor_top=round(min(ads), 1), anchor_base=round(max(ads), 1)))
     return out
+
+
+def section_interval_score(sec: dict, lo: float, hi: float) -> float:
+    """How well a log section covers a known depth interval (a user-typed span).
+
+    Overlap with the section's *label/anchor* depths is used first, so a wrong linear
+    model that extrapolates across the whole sheet cannot swallow a short interval.
+    If there is no overlap, the (negative) gap to the nearest anchor end still ranks
+    the closest section so a known interval can pick one without guessing.
+    """
+    a0 = float(sec.get("anchor_top", sec["top"]))
+    a1 = float(sec.get("anchor_base", sec["base"]))
+    if a1 < a0:
+        a0, a1 = a1, a0
+    ov = min(a1, hi) - max(a0, lo)
+    if ov > 0:
+        return ov
+    if a1 < lo:
+        return a1 - lo
+    if a0 > hi:
+        return hi - a0
+    return ov
 
 
 def _header_match(sections: list[dict], hd: dict) -> list[int]:
@@ -396,8 +466,10 @@ def _header_match(sections: list[dict], hd: dict) -> list[int]:
 
 def _pick_section(L: Layout, track, first_depth, label_interval, use_ocr, depth_range=None, section=None):
     """(layout, calibrate_depth result) for one log section. One section on the sheet: use it.
-    Several: use ``section`` if given, else the one overlapping ``depth_range``, else the one the
-    header's top/bottom depths clearly match; otherwise raise :class:`SectionChoiceNeeded` - no guessing."""
+    Several: use ``section`` if given, else the section whose label/anchor depths best cover
+    a caller-supplied ``depth_range`` (a user-typed span only — never a reference LAS
+    interval), else the one the header's top/bottom depths clearly match; otherwise raise
+    :class:`SectionChoiceNeeded` - no guessing. A paired LAS is not used here."""
     if section == "auto":
         section = None
     if section is not None:
@@ -422,9 +494,12 @@ def _pick_section(L: Layout, track, first_depth, label_interval, use_ocr, depth_
     secs = _section_list(cands)
     pick, why = [], ""
     if depth_range is not None:
-        pick = [c["index"] for c in secs if min(c["base"], depth_range[1]) - max(c["top"], depth_range[0]) > 0]
-        why = "depth_range"
-    elif use_ocr:
+        lo, hi = float(depth_range[0]), float(depth_range[1])
+        i = max(secs, key=lambda c: section_interval_score(c, lo, hi))["index"]
+        i, Li, cal = next(c for c in cands if c[0] == i)
+        cal[3].update(sections=secs, section_used=i, section_reason="depth_range")
+        return Li, cal
+    if use_ocr:
         try:
             pick = _header_match(secs, header_depth_info(L)); why = "header depths"
         except Exception:
@@ -480,13 +555,52 @@ def clip_to_null(v: np.ndarray, x: np.ndarray, width: float, wraps=(), spans=(),
 
 
 def trace_to_values(pan: np.ndarray, T: dict, width: int, scale, scale_type: str = "linear", backup=None,
-                    wrap_side: str = "right", use_hatch: bool = True):
+                    wrap_side: str = "right", use_hatch: bool = True, also_detect: bool = False,
+                    wrap_tol_div: float | None = None):
     """Panel trace -> curve values on the main scale, unwrapped onto the ``backup`` scale where the
     curve leaves the track. Returns (values, wraps). Used by :func:`digitize_curve` and the
-    assisted editor after each re-trace."""
+    assisted editor after each re-trace. Rows the tracer itself followed over the edge (``T["wrapped"]``)
+    are read on the backup scale; ``also_detect`` (with a backup scale) also reads the wraps found
+    from the off-scale rows and hatching, as without the tracer's wrap. ``wrap_tol_div``: how far
+    (in small grid divisions, 1/10 of the track; default :data:`curve_tracing.WRAP_TOL_DIV`, 0.5)
+    the two sides of an edge crossing may differ before the wrapped stretch is taken as the wrong
+    line (:func:`curve_tracing.wrap_continuity`)."""
+    from pylogdigitizer.curve_tracing import WRAP_TOL_DIV, apply_off_ink_null, follow_ink, wrap_continuity
+    if wrap_tol_div is None:
+        wrap_tol_div = WRAP_TOL_DIV
+    apply_off_ink_null(T)
+    if T.get("wrapped") is not None and np.any(T["wrapped"]):
+        # wrapped rows: follow their own ink as a path too (labelled backup), then check that each
+        # edge crossing joins the main-scale curve within wrap_tol_div small divisions (else null)
+        side = (T.get("params") or {}).get("wrap") or wrap_side
+        if T.get("traced_panel") is not None:
+            tp = np.asarray(T["traced_panel"], bool)
+            pk = np.asarray(pan) > (0 if np.asarray(pan).dtype == bool or np.max(pan) <= 1 else 20)
+            ruled = pk.mean(axis=1) >= 0.35 if pk.shape == tp.shape else None
+            # wrapped ink is the same curve on the backup scale: do not apply style scores
+            T.update(follow_ink(T, tp, rows_mask=np.asarray(T["wrapped"], bool), ruled=ruled,
+                                style=False, style_p=None))
+        T.update(wrap_continuity(T, width, side, tol_div=wrap_tol_div))
+
+    def _nan_paper(v):
+        if T.get("null") is None:
+            return v
+        v = np.asarray(v, float).copy()
+        n = min(len(v), len(T["null"]))
+        v[:n] = np.where(np.asarray(T["null"], bool)[:n], np.nan, v[:n])
+        return v
+
     mk = sc.log_scale if scale_type == "log" else sc.linear_scale
     v = mk(0, width, *scale)(T["x"])
     wr = []
+    if T.get("wrapped") is not None and np.any(T["wrapped"]) and not (also_detect and backup is not None):
+        # the tracer followed the curve over the edge (trace_track wrap=...): read those rows on the
+        # backup scale (the next track width when none is given)
+        from pylogdigitizer.scale_wraparound import default_backup
+        bk = backup or default_backup(dict(left=scale[0], right=scale[1], scale_type=scale_type))
+        m = np.asarray(T["wrapped"], bool)
+        v = np.where(m, mk(0, width, *bk)(T["x"]), v)
+        return _nan_paper(v), sw.detect_wraps(m, 1)
     if backup is not None:
         if not use_hatch and T.get("pad", 0) > 0 and "path_padded" in T:
             ncol = T["cost"].shape[1]; pad = T["pad"]
@@ -517,7 +631,12 @@ def trace_to_values(pan: np.ndarray, T: dict, width: int, scale, scale_type: str
             for a, b in fw:
                 v[a:b] = bs[a:b]
             wr = sorted(set(wr) | set(fw))
-    return v, wr
+        if T.get("wrapped") is not None and np.any(T["wrapped"]):
+            # rows where the tracer itself followed the curve over the edge (trace_track wrap=...)
+            m = np.asarray(T["wrapped"], bool)
+            v = np.where(m, mk(0, width, *backup)(T["x"]), v)
+            wr = sorted(set(wr) | set(sw.detect_wraps(m, 1)))
+    return _nan_paper(v), wr
 
 
 def propose_header(path, layout: Layout | None = None, **kw) -> dict:
@@ -540,6 +659,8 @@ def digitize_kwargs_from_proposal(proposal: dict, confirmed: bool = False, **ove
         out["scale"] = (f["scale_left"]["value"], f["scale_right"]["value"])
     if f["backup"]["value"] is not None:
         out["backup"] = tuple(f["backup"]["value"])
+    if _norm_scale_frac(proposal.get("scale_frac")):
+        out["scale_frac"] = _norm_scale_frac(proposal.get("scale_frac"))
     out.update(overrides)
     review = [k for k in ("mnemonic", "scale_left", "scale_right", "scale_type", "backup")
               if proposal[k]["needs_review"] and not ({"scale_left": "scale", "scale_right": "scale"}.get(k, k)
@@ -631,7 +752,7 @@ def apply_auto_backup(s, cv: dict, auto_backup: bool = True):
     from pylogdigitizer.scale_wraparound import default_backup
     if s.T is None or s.dm is None:
         return s
-    wr, _ = trace_wraps(s)
+    wr = list(s.wraps) if s.T.get("wrapped") is not None else trace_wraps(s)[0]
     if not wr:
         return s
     ft = ", ".join(f"{s.dm(s.T['rows'][a]):.0f}-{s.dm(s.T['rows'][b - 1]):.0f}" for a, b in wr[:8])
@@ -648,7 +769,7 @@ def apply_auto_backup(s, cv: dict, auto_backup: bool = True):
 
 def open_color_curve(tif, cv: dict, well: str, trace_kw: dict, edge_px: int = 6, depth_range=None,
                      first_depth=None, label_interval=None, x_range=None, auto_backup: bool = True,
-                     las_path=None):
+                     las_path=None, layout: Layout | None = None, skip_empty: bool = True):
     """AssistedSession for one colour-isolated working image: layout + depth + auto trace.
 
     ``x_range`` is the track's (left, right) x on the original sheet. If the session finds a
@@ -657,6 +778,10 @@ def open_color_curve(tif, cv: dict, well: str, trace_kw: dict, edge_px: int = 6,
     ``auto_backup``: when the trace wraps and ``cv`` has no backup, assume the next full
     track width (:func:`scale_wraparound.default_backup`).
     ``las_path`` is the paired reference LAS used by :meth:`AssistedSession.qc`.
+    ``skip_empty`` is passed to :meth:`AssistedSession.auto_trace` (gaps left as NaN).
+    ``layout``: the sheet's own layout (the working image is cut from its ink). Used when no track
+    layout is found on the working image itself (on a straightened scan a thickened straight curve
+    can look like a track border).
     ``cv['use_hatch']`` (default False) reads hatched off-scale fills as on the black-ink path.
     Track-edge columns are excluded (``edge_px``) so the tracer cannot hug a thick
     printed border — without that the path collapses to a constant edge value.
@@ -669,6 +794,15 @@ def open_color_curve(tif, cv: dict, well: str, trace_kw: dict, edge_px: int = 6,
                         first_depth=first_depth, label_interval=label_interval, trace_kw=dict(trace_kw),
                         las_path=las_path)
     s.open()
+    if s.L is None and layout is not None and layout.ink.shape == s.ink.shape:
+        from dataclasses import replace
+        s.L = replace(layout, ink=s.ink); s.errors.pop("layout", None)
+        s._auto_depth()
+        if s.track in s.L.track_names:
+            try:
+                s.set_section(track=s.track)
+            except Exception as e:
+                s.errors["section"] = str(e)
     if s.pan is None and s.dm is None:
         return s
     box = None
@@ -691,7 +825,7 @@ def open_color_curve(tif, cv: dict, well: str, trace_kw: dict, edge_px: int = 6,
         return s
     if edge_px:
         s.trace_kw["exclude_cols"] = [(0, edge_px), (s.width - edge_px, s.width + 2)]
-    s.auto_trace()
+    s.auto_trace(skip_empty=skip_empty)
     return apply_auto_backup(s, cv, auto_backup=auto_backup)
 
 
@@ -731,7 +865,11 @@ def color_curve_values(s, null_offscale: bool = True, fill_backup=None):
     mk = sc.log_scale if s.scale["type"] == "log" else sc.linear_scale
     v = mk(0, s.width, s.scale["left"], s.scale["right"])(x)
     bk = mk(0, s.width, *s.scale["backup"])(x)
-    wr, conn = trace_wraps(s)
+    if s.T.get("wrapped") is not None:        # the tracer followed the wraps itself (trace_track wrap=...)
+        wr, conn = list(s.wraps), np.zeros(0, bool)
+        bk = np.where(np.isfinite(R["value"]), R["value"], bk)
+    else:
+        wr, conn = trace_wraps(s)
     rows = np.asarray(R["rows"], float)
     for r0, r1 in getattr(s, "backup_intervals", []) or []:
         idx = np.flatnonzero((rows >= r0) & (rows <= r1))
@@ -757,5 +895,651 @@ def color_curve_values(s, null_offscale: bool = True, fill_backup=None):
             v[tail] = bk[tail]
         s.errors["backup_review"] = ("shaded fill used to read the backup scale — review this "
                                      "attribution before trusting the off-scale values")
+    if s.T.get("null") is not None:             # "no curve here" stretches (curve_tracing.refine_trace)
+        v = np.where(np.asarray(s.T["null"], bool)[:len(v)], np.nan, v)
+    if getattr(s, "marks", None):               # rows marked by hand (wrapped / no curve): the session's values
+        sv = np.asarray(R["value"], float); rows = np.asarray(R["rows"], float)
+        for a, b, _ in s.marks:
+            m = (rows >= a) & (rows <= b)
+            v[m] = sv[m]
     return np.asarray(R["depth"], float), v
 
+
+
+def trace_separately(curves: list, paper_jump: float = 1.0, tol: float = 6.0, min_ft: float = 5.0,
+                     ride_share: float = 0.5) -> list:
+    """The line-style curves of one track (``curves``: dicts with ``name``, ``s`` = session, ``review``),
+    each traced on its own, then checked against each other row by row.
+
+    1. Each curve is traced alone on its own line style, and hopping sideways over blank paper costs
+       ``paper_jump`` per paper cell (moving along ink stays cheap), so a curve stays on its own line.
+    2. Two traces that change sides with no meeting on ink in between (a swap): that stretch is
+       switched back. Where they meet on ink (a real crossing) both are kept.
+    3. Two traces on the same ink for at least ``min_ft``: the line goes to the curve whose line style
+       matches better over the whole continuous line (not just the shared stretch); the other is
+       traced again on that stretch only, avoiding it. Still shared after that: flagged for review.
+    4. A curve that sits on another curve's ink on more than ``ride_share`` of its rows (and so has
+       little ink of its own) is left out; a short note is returned so the app can say so.
+    All sessions must cover the same track rows (same panel). Returns notes (and may set ``drop``)."""
+    from pylogdigitizer.curve_tracing import _style_mask
+    cs = [c for c in curves if c["s"].pan is not None]
+    if len(cs) < 2 or len({(tuple(c["s"].section["rows"]), c["s"].pan.shape) for c in cs}) != 1:
+        return []
+    for c in cs:
+        c["s"].trace_kw.pop("avoid_paths", None)
+        c["s"].trace_kw["paper_jump"] = paper_jump
+        c["s"].auto_trace()
+    T0 = cs[0]["s"].T; n = len(T0["x"]); W = cs[0]["s"].pan.shape[1]
+    clean = T0.get("traced_panel")
+    ppf = cs[0]["s"].dm.px_per_ft if cs[0]["s"].dm is not None else 3.0
+    min_rows = max(3, int(min_ft * ppf / float(T0.get("fy", 1) or 1)))
+    rr = np.clip((np.asarray(T0["rows"], float) - T0["row0"]).astype(int), 0, (clean.shape[0] - 1) if clean is not None else 0)
+    masks = {id(c): (_style_mask(clean, c["s"].trace_kw.get("prefer_style")) if clean is not None
+                     and c["s"].trace_kw.get("prefer_style") else None) for c in cs}
+    notes, moves, shared = {}, {}, {}
+
+    def span(st):                                         # depth stretches, top down
+        return ", ".join(f"{a:.0f}-{b:.0f}" for a, b in sorted(set(st)))
+
+    def note(text, a, b):                                 # one note per kind and pair, stretches listed
+        notes.setdefault(text, []).append((ft(a), ft(b - 1)))
+
+    def flag(c, o_, a, b):                                # shared stretch, one review line per pair
+        shared.setdefault((id(c), o_["name"]), (c, []))[1].append((ft(a), ft(b - 1)))
+
+    def xs(c):
+        T = c["s"].T; x = np.asarray(T["x"], float).copy()
+        bad = np.asarray(T.get("off_left", np.zeros(n, bool)), bool) | np.asarray(T.get("off_right", np.zeros(n, bool)), bool)
+        if T.get("null") is not None:
+            bad |= np.asarray(T["null"], bool)
+        x[bad] = np.nan
+        return x
+
+    def row_arrays(T):
+        return [k for k, v in T.items() if isinstance(v, np.ndarray) and v.ndim >= 1 and len(v) == n and k != "rows"]
+
+    def ft(i):
+        return float(cs[0]["s"].dm(T0["rows"][min(i, n - 1)])) if cs[0]["s"].dm is not None else float(i)
+
+    def vote(c, x, a, b):
+        m = masks[id(c)]
+        if m is None or clean is None:
+            return 0.0
+        xi = np.clip(np.round(x[a:b]).astype(int), 0, m.shape[1] - 1); ok = np.isfinite(x[a:b])
+        return float(m[rr[a:b][ok], xi[ok]].mean()) if ok.any() else 0.0
+
+    def runs(mask):
+        e = np.flatnonzero(np.diff(np.r_[0, np.asarray(mask, np.int8), 0]))
+        return [(int(a), int(b)) for a, b in zip(e[::2], e[1::2])]
+
+    for i in range(len(cs)):
+        for j in range(i + 1, len(cs)):
+            A, B = cs[i], cs[j]
+            # 2. swaps: sides changed with no meeting on ink in between
+            xa, xb = xs(A), xs(B); d = xa - xb
+            o = np.where(np.isfinite(d), np.sign(d) * (np.abs(d) > tol), 0)
+            M = np.sign(np.sum(o))
+            if M != 0:
+                for a, b in runs(o == -M):
+                    before, after = o[a - 1] if a > 0 else 0, o[b] if b < n else 0
+                    if before == M and after == M and b - a >= min_rows:   # jumped past each other
+                        TA, TB = A["s"].T, B["s"].T
+                        for k in set(row_arrays(TA)) & set(row_arrays(TB)):
+                            va, vb = TA[k][a:b].copy(), TB[k][a:b].copy()
+                            if va.shape == vb.shape:
+                                TA[k][a:b], TB[k][a:b] = vb, va
+                        note(f"{A['name']} / {B['name']}: lines swapped back at", a, b)
+            # 3. shared ink: decide who owns each long shared stretch
+            xa, xb = xs(A), xs(B)
+            for a, b in runs(np.abs(xa - xb) <= tol):
+                if b - a < min_rows:
+                    continue                                  # a crossing: both keep it
+                line = xa.copy(); lo, hi = a, b               # the whole continuous line around it,
+                for step_, i0 in ((-1, a - 1), (1, b)):       # followed on whichever trace stays on it
+                    r = i0
+                    while 0 <= r < n:
+                        cand = [v for v in (xa[r], xb[r]) if np.isfinite(v) and abs(v - line[r - step_]) < 0.2 * W]
+                        if not cand:
+                            break
+                        line[r] = min(cand, key=lambda v: abs(v - line[r - step_])); r += step_
+                    if step_ < 0:
+                        lo = r + 1
+                    else:
+                        hi = r
+                va, vb = vote(A, line, lo, hi), vote(B, line, lo, hi)
+                if abs(va - vb) < 0.05:
+                    flag(A, B, a, b); flag(B, A, a, b)
+                    continue
+                own, los = (A, B) if va > vb else (B, A)
+                moves.setdefault(id(los), (los, []))[1].append((own, a, b))
+    # the losing curve is traced again once, avoiding the owners on those stretches only
+    for los, lst in moves.values():
+        s = los["s"]; avoid = []
+        for own in {id(o_): o_ for o_, _, _ in lst}.values():
+            pth = np.asarray(own["s"].T["path"], float).copy()
+            if len(pth) != n:
+                continue
+            keep = np.zeros(n, bool)
+            for o_, a, b in lst:
+                if o_ is own:
+                    keep[max(0, a - min_rows):min(n, b + min_rows)] = True
+            pth[~keep] = -1e6
+            avoid.append(pth)
+        if not avoid:
+            continue
+        kw0 = dict(s.trace_kw)
+        s.trace_kw.update(avoid_paths=avoid, avoid_cost=0.97, offscale_cost=max(0.98, float(kw0.get("offscale_cost") or 0)))
+        old = s.T
+        try:
+            s.auto_trace()
+        finally:
+            s.trace_kw.clear(); s.trace_kw.update(kw0)
+        new = s.T; s.T = old
+        xo, xn = np.asarray(old["x"], float), np.asarray(new["x"], float)
+        for o_, a, b in lst:
+            while a > 0 and not abs(xn[a - 1] - xo[a - 1]) <= tol:    # widen to where old and new meet
+                a -= 1
+            while b < n and not abs(xn[b] - xo[b]) <= tol:
+                b += 1
+            for k in set(row_arrays(old)) & set(row_arrays(new)):
+                if old[k].shape == new[k].shape:
+                    old[k][a:b] = new[k][a:b]
+        s._update_values()
+        xl = xs(los)
+        for o_, a, b in lst:
+            if np.mean(np.abs(xl[a:b] - xs(o_)[a:b]) <= tol) > 0.5:
+                flag(los, o_, a, b)
+            else:
+                note(f"{los['name']} moved off {o_['name']}'s line at", a, b)
+    for c in cs:
+        c["s"]._update_values()
+    for (_, other), (c, st) in shared.items():
+        c["review"].append(f"shares ink with {other} at {span(st)} ft")
+    # 4. riding other traces: the curve most often on the others' lines
+    X = {id(c): xs(c) for c in cs}; share = {}
+    for c in cs:
+        x = X[id(c)]; ok = np.isfinite(x)
+        on = np.zeros(n, bool)
+        for o_ in cs:
+            if o_ is not c:
+                on |= np.abs(x - X[id(o_)]) <= tol
+        share[id(c)] = float(on[ok].mean()) if ok.any() else 0.0
+    c = max(cs, key=lambda c: share[id(c)])
+    out = [f"{k} {span(v)} ft" for k, v in notes.items()]
+    if share[id(c)] > ride_share:
+        c["drop"] = (f"{c['name']} was left out: it mostly followed other curves' lines "
+                     f"({100 * share[id(c)]:.0f}% of rows) and had little ink of its own.")
+        out.append(c["drop"])
+    return out
+
+
+def _drop_note(left: list, cs: list, K: int, cue: str) -> list:
+    """Mark the curves left without a line as dropped, with one plain note for the track."""
+    if not left:
+        return []
+    trk = cs[0].get("track", "this track")
+    extra = len(cs) - K
+    pl = lambda k, one, many: one if k == 1 else many
+    match = f" and each curve was matched to the line whose {cue} fits it best" if K > 1 else ""
+    msg = (f"{trk}: the header lists {K} {pl(K, 'curve', 'curves')} here, so {K} {pl(K, 'line was', 'lines were')} "
+           f"traced{match}. {extra} other {pl(extra, cue + ' found here was', cue + 's found here were')} "
+           f"not kept as {pl(extra, 'a separate curve', 'separate curves')}.")
+    for c in left:
+        c["drop"] = msg
+    return [msg]
+
+
+def _finite_end(v):
+    """A numeric scale end, or None when the end is missing or not finite."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if (f == f and abs(f) != float("inf")) else None  # NaN / inf -> None
+
+
+def _scale_ends(c: dict):
+    """Finite left/right ends from the curve dict or its session scale; None if unknown."""
+    l, r = c.get("left"), c.get("right")
+    sc = getattr(c.get("s"), "scale", None) or {}
+    if _finite_end(l) is None:
+        l = sc.get("left")
+    if _finite_end(r) is None:
+        r = sc.get("right")
+    return _finite_end(l), _finite_end(r)
+
+
+def _is_zero(v) -> bool:
+    return v is not None and abs(v) <= 1e-6
+
+
+def _scale_line_constraints(curves: list, n_lines: int) -> dict:
+    """Pin a curve to the edge line when exactly one curve has 0 at that end of its scale.
+
+    Two curves on one track often share a printed 0-at-the-edge scale with a second curve
+    that does not (0 on the right vs. an open or infinite end). Style vote alone can then
+    put the header names on the wrong lines. Conflicts (two curves claiming the same line,
+    or one curve claiming both edges) return no constraint so the style vote stands.
+    """
+    if n_lines < 2:
+        return {}
+    hug_r, hug_l = [], []
+    for i, c in enumerate(curves):
+        l, r = _scale_ends(c)
+        if _is_zero(r) and l is not None and not _is_zero(l):
+            hug_r.append(i)
+        if _is_zero(l) and r is not None and not _is_zero(r):
+            hug_l.append(i)
+    cons = {}
+    if len(hug_r) == 1:
+        cons[hug_r[0]] = n_lines - 1
+    if len(hug_l) == 1:
+        i = hug_l[0]
+        if i in cons:          # the same curve cannot sit on both edges
+            return {}
+        cons[i] = 0
+    if len(set(cons.values())) != len(cons):
+        return {}
+    return cons
+
+
+def _norm_scale_frac(frac) -> list[float] | None:
+    """A confirmed [left, right] fraction of the track, or None when it is missing or the whole track."""
+    if frac is None or frac is False:
+        return None
+    try:
+        lo, hi = float(frac[0]), float(frac[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not (np.isfinite(lo) and np.isfinite(hi)):
+        return None
+    lo, hi = (lo, hi) if lo <= hi else (hi, lo)
+    lo, hi = max(0.0, min(1.0, lo)), max(0.0, min(1.0, hi))
+    if hi - lo < 0.08 or hi - lo > 0.85:
+        return None
+    return [lo, hi]
+
+
+def _curve_scale_frac(c: dict) -> list[float] | None:
+    """Window from the curve dict or its session; None when the curve uses the whole track."""
+    fr = c.get("scale_frac")
+    if fr is None:
+        sc = getattr(c.get("s"), "scale", None) or {}
+        fr = sc.get("frac")
+    return _norm_scale_frac(fr)
+
+
+def _frac_bounds(width: float, frac, overshoot: float = 0.03) -> tuple[float, float]:
+    """Panel-x window from a track fraction, with a small overshoot at each end."""
+    lo, hi = frac
+    pad = float(overshoot) * float(width)
+    return max(0.0, lo * width - pad), min(float(width) - 1.0, hi * width + pad)
+
+
+def _curve_object_labels(clean: np.ndarray, join_px: int = 21, style_masks=None) -> np.ndarray:
+    """Label grid-removed curve ink as objects: a short vertical close joins dashes and
+    depth-line cuts, then each connected piece (optionally split by line style or colour
+    first) gets its own id. Returns an int label image, 0 = no ink."""
+    import cv2
+    clean = np.asarray(clean, bool)
+    labels = np.zeros(clean.shape, np.int32)
+    groups = list(style_masks) if style_masks else [clean]
+    k = max(1, int(join_px))
+    kern = np.ones((k, 1), np.uint8)
+    nid = 1
+    for m in groups:
+        m = np.asarray(m, bool) & clean
+        if not m.any():
+            continue
+        closed = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_CLOSE, kern)
+        _, lab = cv2.connectedComponents(closed, connectivity=8)
+        for i in range(1, int(lab.max()) + 1):
+            pix = (lab == i) & m
+            if pix.any():
+                labels[pix] = nid
+                nid += 1
+    return labels
+
+
+def _prefer_objects(labels: np.ndarray, x, rr, min_share: float = 0.05) -> np.ndarray | None:
+    """Soft prefer-mask: objects this trace already sits on (never a hard exclusion)."""
+    x = np.asarray(x, float)
+    W = labels.shape[1]
+    ok = np.isfinite(x)
+    if not ok.any():
+        return None
+    xi = np.clip(np.round(x[ok]).astype(int), 0, W - 1)
+    ids, counts = np.unique(labels[np.asarray(rr)[ok], xi], return_counts=True)
+    keep_c = (ids > 0)
+    ids, counts = ids[keep_c], counts[keep_c]
+    if not len(ids):
+        return None
+    thresh = max(3, min_share * float(counts.sum()))
+    keep = ids[counts >= thresh]
+    if not len(keep):
+        keep = np.array([ids[int(np.argmax(counts))]])
+    return np.isin(labels, keep)
+
+
+def trace_by_lines(curves: list, n_lines: int | None = None, paper_jump: float = 1.0, tol: float = 6.0,
+                   min_ft: float = 5.0, gap_frac: float = 0.03, use_gap: bool = True, use_guard: bool = True,
+                   use_local: bool = True, object_guide: bool = False, object_join_px: int | None = None) -> list:
+    """The curves of one track picked by line, not by line style (or colour).
+
+    ``curves``: dicts with ``name``, ``cls`` (style or colour class), ``header`` (set when the name
+    comes from the printed header) and ``s`` (session; all on the same track panel).
+
+    1. Seed: as many lines as the header names curves in this track (``n_lines``; else one per curve)
+       are found on the ink, each one avoiding the lines found before it, with no style preference.
+    2. The lines are put in order left to right and each is traced again between its neighbours, so
+       two lines never cross (they may touch on shared ink). Short gaps along a line (dashes, dots)
+       are not paper here (``gap_frac``, the line is known).
+    3. Guard: a straight stretch with no ink of its own (a ride along an erased grid column) and a
+       sideways chord over blank paper are left out (null) instead of drawn.
+    4. Each curve gets the line whose ink best matches its style (or colour): a soft vote.
+    5. Local re-trace: where a line is still off-scale or null for ``min_ft`` or more, or has no ink
+       under it for a third of that (joined straight over a gap: a spike lying along a depth line,
+       whose ink the grid removal took), it is traced again there only (no style, curve ink on depth lines kept); the new stretch is used only if it
+       is on ink and on no other line.
+    6. A curve pressed against a track edge (ink wider than the border line along a stretch where the
+       outermost line is off or null) is traced along that edge. Spike-tip and gap-spike insertion
+       is not used: no sample is moved to a far sideways tip. A point is either the tracer's
+       position or NaN.
+    7. A curve whose printed scale occupies only part of the track (``scale_frac``) is retraced
+       inside that column window, with a small overshoot, intersected with its neighbour bounds.
+       Going past the window is not wrap (wrap needs a backup). The trace is clipped to the window.
+    8. Optional ``object_guide`` (off by default): grid-removed ink is split into objects
+       (short vertical gaps closed, then style or colour) and the objects a line already
+       sits on are a soft cost preference, never a hard exclusion.
+    Curves left without a line are left out with one plain note per track. Returns notes."""
+    import cv2, itertools
+    from pylogdigitizer.curve_tracing import _style_mask
+    cs = [c for c in curves if c["s"].pan is not None]
+    if len(cs) < 2 or len({(tuple(c["s"].section["rows"]), c["s"].pan.shape) for c in cs}) != 1:
+        return []
+    hdr = [c for c in cs if c.get("header")]
+    K = int(n_lines or len(hdr) or len(cs)); K = max(1, min(K, len(cs)))
+    s0 = cs[0]["s"]
+    colour = any(str(c.get("kind", "")).startswith("color") for c in cs)
+    if colour:
+        # colour scan: each curve's working image holds only its colour, so its trace already sits on
+        # one line and the colour says which curve it is. Same seeding count (the header); the
+        # black-and-white steps are not used: colour curves may cross (no bounds), a straight in-gauge
+        # curve is real (no guard), and spike tips were tried on colour and lowered the scores.
+        want = hdr[:K] if len(hdr) >= K else (hdr + sorted([c for c in cs if c not in hdr],
+                                                            key=lambda c: -(c.get("coverage") or 0)))[:K]
+        return _drop_note([c for c in cs if c not in want], cs, K, "colour")
+
+    def run(**kw):
+        kw0, T0 = dict(s0.trace_kw), s0.T
+        s0.trace_kw.pop("avoid_paths", None)
+        s0.trace_kw.update(prefer_style=None, paper_jump=paper_jump, **kw)
+        try:
+            s0.auto_trace(); return s0.T
+        finally:
+            s0.trace_kw.clear(); s0.trace_kw.update(kw0); s0.T = T0
+
+    def off(T):
+        n_ = len(T["x"]); b = np.zeros(n_, bool)
+        for k in ("off_left", "off_right", "null"):
+            if T.get(k) is not None:
+                b |= np.asarray(T[k], bool)[:n_]
+        return b
+
+    def xs(T):
+        return np.where(off(T), np.nan, np.asarray(T["x"], float))
+
+    lines = []
+    for i in range(K):                                   # 1. seeds
+        lines.append(run(avoid_paths=[L["path"] for L in lines] or None, avoid_cost=0.99))
+    n = len(lines[0]["x"])
+    clean = np.asarray(lines[0].get("traced_panel"), bool) if lines[0].get("traced_panel") is not None else None
+    T0 = lines[0]; rr = np.clip((np.asarray(T0["rows"], float) - T0["row0"]).astype(int), 0, (clean.shape[0] - 1) if clean is not None else 0)
+    ink = cv2.dilate(clean.astype(np.uint8), np.ones((3, 5), np.uint8)).astype(bool) if clean is not None else None
+    ppf = s0.dm.px_per_ft if s0.dm is not None else 3.0
+    min_rows = max(3, int(min_ft * ppf / float(T0.get("fy", 1) or 1)))
+    lines.sort(key=lambda T: np.nanmedian(xs(T)) if np.isfinite(xs(T)).any() else 1e9)
+
+    def bounds(i, L):
+        lo = xs(L[i - 1]) if i > 0 else None
+        hi = xs(L[i + 1]) if i + 1 < len(L) else None
+        return (lo, hi)
+
+    def own(T):                                          # the ink runs a line sits on, row by row
+        m = np.zeros(clean.shape, bool); x = xs(T)
+        for i in np.flatnonzero(np.isfinite(x)):
+            r, xi = rr[i], int(round(x[i])); row = ink[r]
+            if not row[max(0, xi - 3):xi + 4].any():
+                continue
+            a = b = min(max(xi, 0), len(row) - 1)
+            while a > 0 and row[a - 1]:
+                a -= 1
+            while b < len(row) - 1 and row[b + 1]:
+                b += 1
+            m[r, max(0, a - 3):b + 4] = True
+        return m
+
+    def taken(i, L):
+        if clean is None:
+            return None
+        m = np.zeros(clean.shape, bool)
+        for j, T in enumerate(L):
+            if j != i:
+                m |= own(T)
+        return m
+
+    if K > 1:                                            # 2. ordered, each between its neighbours
+        for i in range(K):
+            lines[i] = run(bounds=bounds(i, lines), avoid_mask=taken(i, lines), avoid_cost=0.99,
+                           paper_gap_frac=gap_frac if use_gap else 0.0)
+
+    def on_ink(x, a, b):
+        if ink is None:
+            return 1.0
+        xi = np.clip(np.round(x[a:b]).astype(int), 0, ink.shape[1] - 1); ok = np.isfinite(x[a:b])
+        return float(ink[rr[a:b][ok], xi[ok]].mean()) if ok.any() else 0.0
+
+    def runs(mask):
+        e = np.flatnonzero(np.diff(np.r_[0, np.asarray(mask, np.int8), 0]))
+        return [(int(a), int(b)) for a, b in zip(e[::2], e[1::2])]
+
+    def guard(T):                                        # 3. no straight ride / chord without own ink
+        if ink is None:
+            return T
+        x = np.asarray(T["x"], float); nul = np.asarray(T.get("null", np.zeros(n, bool)), bool).copy()
+        o = off(T); W = ink.shape[1]
+        xi = np.clip(np.round(np.nan_to_num(x)).astype(int), 0, W - 1)
+        for a, b in runs(~ink[rr, xi] & ~o):           # no own ink under the line for min_ft or more
+            if b - a >= min_rows:
+                nul[a:b] = True
+        wid = np.zeros(n, int)                           # width of the ink run under the line
+        for i in np.flatnonzero(~o & ink[rr, xi]):
+            row = clean[rr[i]]; a = b = xi[i]
+            while a > 0 and row[a - 1]:
+                a -= 1
+            while b < W - 1 and row[b + 1]:
+                b += 1
+            wid[i] = b - a + 1 if row[xi[i]] else 0
+        thin_straight = np.r_[np.abs(np.diff(x)) <= 1.0, False] & (wid > 0) & (wid <= 5) & ~o
+        for a, b in runs(thin_straight):                 # a ride along a thin straight line (grid left-over)
+            if b - a >= min_rows:
+                nul[a:b] = True
+        for i in np.flatnonzero(np.abs(np.diff(x)) > 0.15 * W):
+            if o[i] or o[i + 1]:
+                continue
+            lo, hi = int(min(x[i], x[i + 1])), int(max(x[i], x[i + 1])) + 1
+            r0_, r1_ = rr[i], rr[i + 1] + 1
+            if ink[r0_:r1_, lo:hi].any(axis=0).mean() < 0.5:
+                nul[i + 1] = True                        # the line is broken there, not drawn across
+        T["null"] = nul
+        return T
+
+    if use_guard:
+        lines = [guard(T) for T in lines]
+    # 4. which curve is which line: 0-at-the-edge scale pins a unique curve to that edge;
+    #    then style (or colour) vote, ties by left-to-right header order
+    want = hdr if len(hdr) >= K else (hdr + sorted([c for c in cs if c not in hdr], key=lambda c: -(c.get("coverage") or 0)))[:K]
+    masks = {id(c): (_style_mask(clean, c["cls"]) if clean is not None and c.get("cls") else None) for c in want}
+
+    def vote(c, T):
+        m = masks[id(c)]; x = xs(T); ok = np.isfinite(x)
+        if m is None or not ok.any():
+            return 0.0
+        xi = np.clip(np.round(x[ok]).astype(int), 0, m.shape[1] - 1)
+        return float(m[rr[ok], xi].mean())
+
+    V = np.array([[vote(c, T) for T in lines] for c in want])
+    perms = list(itertools.permutations(range(K)))
+    cons = _scale_line_constraints(want, K)
+    if cons:
+        pinned = [p for p in perms if all(p[i] == j for i, j in cons.items())]
+        if pinned:
+            perms = pinned
+    best = max(perms, key=lambda p: (round(sum(V[a, p[a]] for a in range(K)), 3),
+                                     -sum(abs(a - p[a]) for a in range(K))))
+    # 5. local re-trace on bad stretches only
+    along = None
+    if use_local and ink is not None:
+        for i, T in enumerate(lines):
+            xi_ = np.clip(np.round(np.nan_to_num(np.asarray(T["x"], float))).astype(int), 0, ink.shape[1] - 1)
+            bare = ~ink[rr, xi_]                         # no ink under the line: joined straight over a gap
+            bad = [(a, b) for a, b in runs(off(T)) if b - a >= min_rows]
+            bad += [(a, b) for a, b in runs(bare & ~off(T)) if b - a >= max(3, min_rows // 3)]
+            if not bad:
+                continue
+            N_ = run(bounds=bounds(i, lines), avoid_mask=taken(i, lines), avoid_cost=0.99, keep_along_lines=True,
+                     paper_gap_frac=gap_frac if use_gap else 0.0)
+            if use_guard:
+                N_ = guard(N_)
+            if N_.get("traced_panel") is not None:       # grid-free ink with depth-line ink kept
+                along = cv2.dilate(np.asarray(N_["traced_panel"], bool).astype(np.uint8), np.ones((3, 5), np.uint8)).astype(bool)
+            xn = xs(N_); oth = [xs(L) for j, L in enumerate(lines) if j != i]
+            for a, b in bad:
+                if not np.isfinite(xn[a:b]).mean() > 0.5:
+                    continue
+                if on_ink(xn, a, b) < 0.6 or any(np.nanmean(np.abs(xn[a:b] - ox[a:b]) <= tol) > 0.5 for ox in oth):
+                    continue
+                for k in [k for k, v in T.items() if isinstance(v, np.ndarray) and v.ndim >= 1 and len(v) == n and k != "rows"]:
+                    if k in N_ and np.shape(N_[k]) == np.shape(T[k]):
+                        T[k] = T[k].copy(); T[k][a:b] = N_[k][a:b]
+    Wpan = float((clean.shape[1] if clean is not None else (ink.shape[1] if ink is not None else 0)) or 0)
+    for a, c in enumerate(want):                         # 7. printed scale window (narrower than the track)
+        fr = _curve_scale_frac(c)
+        if fr is None or Wpan < 8:
+            continue
+        if c.get("s") is not None and (c["s"].trace_kw or {}).get("wrap"):
+            continue                                     # wrap uses the other edge; do not clip it
+        j = best[a]
+        lo, hi = _frac_bounds(Wpan, fr)
+        b_lo, b_hi = bounds(j, lines)
+        lo_a = np.full(n, lo); hi_a = np.full(n, hi)
+        if b_lo is not None:
+            lo_a = np.fmax(lo_a, np.where(np.isfinite(b_lo), b_lo, lo))
+        if b_hi is not None:
+            hi_a = np.fmin(hi_a, np.where(np.isfinite(b_hi), b_hi, hi))
+        N_ = run(bounds=(lo_a, hi_a), avoid_mask=taken(j, lines), avoid_cost=0.99,
+                 paper_gap_frac=gap_frac if use_gap else 0.0)
+        if use_guard:
+            N_ = guard(N_)
+        if np.isfinite(xs(N_)).mean() > 0.5:
+            lines[j] = N_
+    if object_guide and clean is not None:               # 8. soft object preference (never exclusion)
+        from pylogdigitizer.curve_tracing import _style_mask as _sm
+        style_masks = []
+        for c in want:
+            if c.get("cls"):
+                m = _sm(clean, c["cls"])
+                if m is not None and np.asarray(m).any():
+                    style_masks.append(np.asarray(m, bool))
+        join = object_join_px if object_join_px is not None else max(8, int(round(6.0 * ppf)))
+        labs = _curve_object_labels(clean, join_px=join, style_masks=style_masks or None)
+        for a, c in enumerate(want):
+            j = best[a]
+            pref = _prefer_objects(labs, xs(lines[j]), rr)
+            if pref is None or pref.mean() < 1e-4:
+                continue
+            fr = _curve_scale_frac(c)
+            if fr is not None and not (c.get("s") is not None and (c["s"].trace_kw or {}).get("wrap")):
+                lo, hi = _frac_bounds(clean.shape[1], fr)
+                b_lo, b_hi = bounds(j, lines)
+                lo_a = np.full(n, lo); hi_a = np.full(n, hi)
+                if b_lo is not None:
+                    lo_a = np.fmax(lo_a, np.where(np.isfinite(b_lo), b_lo, lo))
+                if b_hi is not None:
+                    hi_a = np.fmin(hi_a, np.where(np.isfinite(b_hi), b_hi, hi))
+                bnds = (lo_a, hi_a)
+            else:
+                bnds = bounds(j, lines)
+            N_ = run(bounds=bnds, avoid_mask=taken(j, lines), avoid_cost=0.99, prefer=pref,
+                     paper_gap_frac=gap_frac if use_gap else 0.0)
+            if use_guard:
+                N_ = guard(N_)
+            if np.isfinite(xs(N_)).mean() > 0.5:
+                lines[j] = N_
+    if clean is not None:                                # 6. a curve pressed against a track edge
+        pan = np.asarray(s0.pan, bool); W = pan.shape[1]
+        def edge_run(side):                              # ink width touching that edge, per trace row
+            P_ = pan[rr] if side == 0 else pan[rr, ::-1]
+            first_paper = np.where(P_.any(axis=1), np.argmin(P_, axis=1), 0)
+            first_paper[P_.all(axis=1)] = W
+            return first_paper
+        for side, j in ((0, 0), (1, len(lines) - 1)):
+            wr = edge_run(side); ok = wr < W // 4        # depth lines: the whole row
+            if not ok.any():
+                continue
+            bw = int(np.median(wr[ok]))                  # the border line itself
+            T = lines[j]; o = off(T); x = np.asarray(T["x"], float).copy()
+            for a_, b_ in runs(o):
+                if b_ - a_ < min_rows:
+                    continue
+                seg = wr[a_:b_]; good = ok[a_:b_]
+                if not good.any() or np.mean(seg[good] > bw) < 0.3:
+                    continue
+                xe = np.where(good, np.clip(seg, bw, W // 4), bw).astype(float)
+                xe = np.median(np.lib.stride_tricks.sliding_window_view(np.pad(xe, 2, mode="edge"), 5), axis=1)
+                # (median of 5 rows: no single-row ticks at broken depth lines)
+                x[a_:b_] = xe if side == 0 else W - 1 - xe
+                for k in ("off_left", "off_right", "null"):
+                    if T.get(k) is not None:
+                        T[k] = np.asarray(T[k], bool).copy(); T[k][a_:b_] = False
+            T["x"] = x
+    # last 1-px pass after every re-trace (window, object guide, edge run): the flat-turn
+    # tip rule uses the path as it stands now, and depth-line ink is only the piece on this
+    # curve's body (never the whole ruled line)
+    raw = np.asarray(s0.pan, bool) if getattr(s0, "pan", None) is not None else None
+    # always the grid-free panel of this track, not a later retrace's traced_panel
+    # (those can keep depth-line ink after a keep_along_lines retrace)
+    clean_use = clean
+    if raw is not None:
+        from pylogdigitizer.separation import remove_straight_grid
+        from pylogdigitizer.curve_tracing import _drop_border_strips
+        clean_use = _drop_border_strips(remove_straight_grid(raw))
+    elif clean_use is None and s0.T:
+        clean_use = (s0.T or {}).get("traced_panel")
+    if clean_use is not None and lines:
+        ppf = ((s0.T or {}).get("params") or {}).get("px_per_ft") if s0.T else None
+        gcols = (s0.T or {}).get("grid_cols", ()) if s0.T else ()
+        for a in range(len(want)):
+            j = int(best[a])
+            T = lines[j]
+            if T.get("traced_panel") is None:
+                T = dict(T, traced_panel=clean_use)
+            neigh = [lines[int(best[b])]["x"] for b in range(len(want)) if b != a]
+            lines[j] = ct.refine_trace(T, clean_use, ppf, T.get("grid_cols", gcols),
+                                       neighbour_x=neigh, raw=raw)
+    for a, c in enumerate(want):                         # clip to the printed scale window
+        fr = _curve_scale_frac(c)
+        if fr is None or (c.get("s") is not None and (c["s"].trace_kw or {}).get("wrap")):
+            continue
+        Wclip = float((clean.shape[1] if clean is not None else ink.shape[1]) if (clean is not None or ink is not None) else Wpan)
+        lo, hi = _frac_bounds(Wclip, fr)
+        T = lines[best[a]]
+        x = np.asarray(T["x"], float).copy()
+        T["x"] = np.where(np.isfinite(x), np.clip(x, lo, hi), x)
+    notes = []
+    for a, c in enumerate(want):
+        T = lines[best[a]]
+        c["s"].T = {k: (v.copy() if isinstance(v, np.ndarray) and v.ndim >= 1 and len(v) == n else v) for k, v in T.items()}
+        c["s"]._update_values()
+        c["line_vote"] = round(float(V[a, best[a]]), 3)
+    return notes + _drop_note([c for c in cs if c not in want], cs, K, "line style")

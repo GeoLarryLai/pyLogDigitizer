@@ -2,11 +2,13 @@
 # Copyright (C) 2026 Larry Syu-Heng Lai
 """Bundled curve mnemonic / alias table for header OCR.
 
-Canonical mnemonics follow the CWLS LAS 2.0 ``~Curve`` section conventions and the common
-SPWLA / vendor mnemonic usage (GR, SP, CALI, RHOB, NPHI, DT, ILD, ...). Aliases include vendor
-variants and the long printed track-header phrases found on analog logs ("COMPENSATED NEUTRON
-POROSITY", "GAMMA RAY", "INTERVAL TRANSIT TIME"). ``units`` lists printed unit spellings mapped
-to a canonical LAS unit string; ``scale_type`` is the usual presentation (resistivity: log).
+Canonical (output) mnemonics follow CWLS LAS 2.0 ``~Curve`` usage and common SPWLA / vendor
+names, preferring a specific tool mnemonic over a generic category name (SN not RESS, LN not
+RESD, RLAT not LAT). Aliases include vendor variants and the long printed track-header phrases
+found on analog logs. Electrical-survey (ES) names follow Crain's ES log table (R16/SN/RESS,
+R64/LN/RESD, R18/LT/RLAT) and Geologic / Open Well Data usage. ``units`` lists printed unit
+spellings mapped to a canonical LAS unit string; ``scale_type`` is the usual presentation
+(resistivity: log).
 """
 from __future__ import annotations
 
@@ -64,15 +66,45 @@ CURVES: dict[str, dict] = {
     "MSFL": dict(family="resistivity", unit="OHMM", scale_type="log",
                  aliases=["MSFL", "MLL", "RXO", "MICROLATEROLOG"],
                  phrases=["MICRO SPHERICALLY FOCUSED", "MICROLATEROLOG", "FLUSHED ZONE RESISTIVITY"]),
+    # Electrical survey (ES log): output the specific tool name, not the generic shallow/deep bucket.
+    # Crain: 16" normal = R16, SN, or RESS; 64" normal = R64, LN, or RESD; 18'8" lateral = R18, LT, or RLAT.
+    # Unlabeled NORMAL (no spacing) defaults to SN (the usual 16" short normal). R18 as an alias only
+    # matches the token R18 (the 18'8" lateral), not any header that happens to contain 18.
+    "SN":   dict(family="resistivity", unit="OHMM", scale_type="log",
+                 aliases=["SN", "RESS", "R16", "RSN", "N16", "NORM"],
+                 phrases=["SHORT NORMAL", "AMPLIFIED SHORT NORMAL", "NORMAL 16", "AM 16"]),
+    "LN":   dict(family="resistivity", unit="OHMM", scale_type="log",
+                 aliases=["LN", "RESD", "R64", "RLN", "N64"],
+                 phrases=["LONG NORMAL", "NORMAL 64", "AM 64"]),
+    "RLAT": dict(family="resistivity", unit="OHMM", scale_type="log",
+                 aliases=["RLAT", "LAT", "LT", "R18"],
+                 phrases=["LATERAL", "LATERAL DEVICE"]),
     "RES":  dict(family="resistivity", unit="OHMM", scale_type="log",
                  aliases=["RES", "RT", "RESISTIVITY", "INDUCTION"],
-                 phrases=["RESISTIVITY", "RESISTIVITY OHMS M2 M", "OHMS M2 M", "INDUCTION",
-                          "LONG NORMAL", "SHORT NORMAL", "AMPLIFIED SHORT NORMAL", "LATERAL",
-                          "INDUCTION RESISTIVITY", "OHM METERS"]),
+                 phrases=["RESISTIVITY", "RESISTIVITY OHMS M2 M", "OHMS M2 M",
+                          "INDUCTION RESISTIVITY", "OHM METERS", "INDUCTION"]),
     "COND": dict(family="conductivity", unit="MMHO/M", scale_type="linear",
                  aliases=["COND", "CILD", "CIL"],
                  phrases=["CONDUCTIVITY", "MILLIMHOS PER METER", "MILLIMHOS M", "INDUCTION CONDUCTIVITY"]),
 }
+
+# Optional caller-supplied phrase/alias -> canonical mnemonic (see register_aliases).
+CUSTOM_ALIASES: dict[str, str] = {}
+
+
+def register_aliases(mapping: dict[str, str] | None = None, *, clear: bool = False) -> dict[str, str]:
+    """Add header phrases or aliases that resolve to a canonical output mnemonic (package API).
+
+    Keys are printed labels or LAS-style names (``"NORMAL AM 16"``, ``"FOO"``). They are tried
+    together with the bundled table. Pass ``clear=True`` to drop earlier custom entries first.
+    Returns the active custom mapping.
+    """
+    if clear:
+        CUSTOM_ALIASES.clear()
+    if mapping:
+        CUSTOM_ALIASES.update({str(k).upper(): str(v).upper() for k, v in mapping.items()})
+    return dict(CUSTOM_ALIASES)
+
 
 # printed unit spelling (normalised, uppercase, no punctuation except /) -> canonical LAS unit
 UNITS: dict[str, str] = {

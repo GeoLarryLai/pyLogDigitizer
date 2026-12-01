@@ -81,7 +81,8 @@ def test_guide_stroke_pulls_trace(project):
     s.add_stroke(pts)
     R = s.result(); m = (R["rows"] >= r - 50) & (R["rows"] <= r + 50)
     assert np.abs(R["x_panel"][m] - xa(R["rows"][m])).max() < 10
-    assert s.overlay()["strokes"] and len(s.overlay()["strokes"][0]) == 7
+    st = s.overlay()["strokes"][0]                              # stored one value per DP row (0.5.0)
+    assert len(st) == len({s._dp(r) for r, _ in st}) and all(b[0] > a[0] for a, b in zip(st, st[1:]))
     s.remove_stroke(0); assert s.strokes == []
 
 
@@ -198,3 +199,24 @@ def test_hidden_interval_is_null_and_a_tricky_spot(project, tmp_path):
     s.clear_hidden_intervals()
     assert s.hidden_intervals == [] and np.isfinite(s.result()["value"][m]).all()
     assert not [p for p in s.check_spots() if p["kind"] == "hidden"]
+
+
+def test_mark_rows_wrapped_and_no_curve(project):
+    """Marked depth ranges: wrapped past right adds one scale width (150), past left subtracts it,
+    no curve gives null; outside the marks nothing changes; marks round-trip and clear."""
+    from pylogdigitizer.assisted_tracing import AssistedSession, SessionError
+    from pylogdigitizer import workflows as wf
+    s = _session(project); v0 = np.array(s.values, float); rows = s.T["rows"]
+    s.mark_rows(1000, 1100, "wrapped_right"); s.mark_rows(1500, 1400, "wrapped_left"); s.mark_rows(2000, 2100, "no_curve")
+    v = np.asarray(s.values, float)
+    a = (rows >= 1000) & (rows <= 1100); b = (rows >= 1400) & (rows <= 1500); c = (rows >= 2000) & (rows <= 2100)
+    assert np.allclose(v[a], v0[a] + 150) and np.allclose(v[b], v0[b] - 150) and np.isnan(v[c]).all()
+    rest = ~(a | b | c)
+    assert np.allclose(v[rest], v0[rest], equal_nan=True)
+    d, vv = wf.color_curve_values(s)
+    assert np.isnan(vv[c]).all() and np.allclose(vv[a], v0[a] + 150)
+    with pytest.raises(SessionError):
+        s.mark_rows(0, 10, "sideways")
+    s2 = AssistedSession.from_session_file(s.save_session(project / "marks.session.json"))
+    assert s2.marks == s.marks and np.isnan(np.asarray(s2.values, float)[c]).all()
+    s.clear_marks(); assert np.allclose(np.asarray(s.values, float), v0, equal_nan=True)

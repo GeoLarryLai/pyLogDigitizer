@@ -62,6 +62,7 @@ body[data-step=save]{--accent:#16a34a;--accent-d:#15803d}
 #layers label:has(#lyHl:checked){background:#1f2937;border-color:#1f2937;color:#fff}
 #layers label:has(#lyGrid:checked){background:#ccfbf1;border-color:#0d9488}
 #layers label:has(#lyTr:checked){background:linear-gradient(90deg,#dbeafe,#fee2e2,#dcfce7);border-color:#64748b}
+#layers label:has(#lyNg:checked){background:#fef3c7;border-color:#d97706}
 /* Curves: view switch, header OCR table and the scale pop-ups */
 .seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;margin:0 0 8px} .seg button{flex:1;border:0;border-radius:0;background:#fff}
 .seg button.on{background:var(--accent);color:#fff;font-weight:600}
@@ -79,3 +80,14 @@ details.dd .ddl{max-height:220px;overflow:auto;margin-top:4px} details.dd label{
 .og{border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:6px;padding:4px 8px;margin:6px 0} .og-h{font-weight:600;font-size:12px}
 
 .card.vnote{border-left:4px solid #0f766e;background:#f0fdfa}
+.sgfig{display:flex;gap:10px;height:calc(100% - 26px)} .sgfig figure{flex:1;margin:0;display:flex;flex-direction:column;align-items:center;min-width:0}
+.sgfig img{max-height:calc(100% - 22px);max-width:100%;object-fit:contain;border:1px solid var(--line);background:#fff} .sgfig figcaption{font-size:12px;color:#555;margin-top:4px}
+#fig.sg{width:min(320px,40%)}
+
+.cp-note{margin:6px 0 0;font-size:11.5px;line-height:1.35;color:#57534e;max-width:36em}
+
+#fig.sgstage{width:min(560px,52%)}
+#fig.sgstage .sgone{display:flex;flex-direction:column;align-items:center;height:calc(100% - 22px)}
+#fig.sgstage .sgone img{max-height:calc(100% - 22px);max-width:100%;object-fit:contain;border:1px solid var(--line);background:#fff}
+#sgStages{flex-wrap:wrap}
+#sgStages button{font-size:12px;padding:4px 8px}

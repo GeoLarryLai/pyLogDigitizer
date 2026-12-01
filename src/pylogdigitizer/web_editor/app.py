@@ -40,7 +40,7 @@ from pylogdigitizer import curve_tracing as ct
 
 STATIC = Path(__file__).parent / "static"
 SETTING_KEYS = ("track", "scale", "scale_type", "backup", "wrap_side", "use_hatch", "first_depth", "label_interval",
-                "use_ocr", "x_range", "rows", "trace_kw")
+                "use_ocr", "x_range", "rows", "trace_kw", "scale_frac")
 
 
 def _clean(o):
@@ -72,7 +72,8 @@ def catalog(root: Path) -> list[dict]:
                 scan = f"{data}/{w['dir']}/{r['scan']}"
                 out.append(dict(id=f"{w['name']}|{r['scan']}|{r['curve']}", well=w["name"], scan=scan, curve=r["curve"],
                                 las=f"{data}/{w['dir']}/{w['las']}" if w.get("las") else None, settings=st,
-                                scale_source=r.get("scale_source", ""), profile=cfg.get("profile", "")))
+                                scale_source=r.get("scale_source", ""), note=r.get("note", ""),
+                                profile=cfg.get("profile", "")))
                 seen.add(scan)
     ex = root / "example_data"
     extra = {".tif", ".tiff", ".jpg", ".jpeg", ".png", ".pdf"}
@@ -83,6 +84,71 @@ def catalog(root: Path) -> list[dict]:
         if rel not in seen:
             out.append(dict(id=rel, well=p.parent.name, scan=rel, curve="GR", las=None, settings={}, scale_source="", profile=""))
     return out
+
+
+def catalog_runs_for(root: Path, scan=None, well: str | None = None) -> list[dict]:
+    """Dataset-profile runs for one scan (same file name, optionally the same well)."""
+    name = Path(scan).name if scan else ""
+    out = []
+    for e in catalog(root):
+        if name and Path(e["scan"]).name != name:
+            continue
+        if well and e.get("well") and e["well"] != well and not str(well).startswith(e["well"]):
+            # well folder names often include the API suffix
+            if e["well"] not in str(well) and str(well) not in e["well"]:
+                continue
+        out.append(e)
+    return out
+
+
+def apply_profile_scales(curves: list[dict], runs: list[dict]) -> None:
+    """Copy profile scales, backup, wrap and notes onto identified curves (match by curve name).
+
+    A run with no finite scale ends and ``scale_source: assumed`` is left as a note only:
+    placeholder 0–1 ends are not shown as if they were a measured scale.
+    """
+    by = {str(r.get("curve") or "").upper(): r for r in runs}
+    for c in curves:
+        run = by.get(str(c.get("name") or "").upper())
+        if not run:
+            continue
+        st = dict(run.get("settings") or {})
+        src = run.get("scale_source") or ""
+        note = run.get("note") or ""
+        if src:
+            c["scale_source"] = src
+        if note:
+            c["scale_note"] = note
+        scale = st.get("scale")
+        if scale is not None:
+            left, right = scale[0], scale[1]
+            c["left"], c["right"] = left, right
+            if st.get("scale_type"):
+                c["type"] = st["scale_type"]
+            if st.get("backup") is not None:
+                c["backup"] = tuple(st["backup"])
+            s = c.get("s")
+            if s is not None:
+                s.set_scale(left, right, c.get("type") or st.get("scale_type") or s.scale.get("type") or "linear",
+                            backup=c.get("backup") if c.get("backup") is not None else s.scale.get("backup"),
+                            wrap_side=st.get("wrap_side") or s.scale.get("wrap_side") or "right",
+                            use_hatch=st["use_hatch"] if "use_hatch" in st else None)
+        elif src == "assumed":
+            c["left"] = None
+            c["right"] = None
+            rev = list(c.get("review") or [])
+            flag = "scale (assumed, not verified)"
+            if flag not in rev:
+                rev.append(flag)
+            c["review"] = rev
+        fr = st.get("scale_frac")
+        if fr is not None:
+            from pylogdigitizer.workflows import _norm_scale_frac
+            fr = _norm_scale_frac(fr)
+            c["scale_frac"] = fr
+            s = c.get("s")
+            if s is not None and isinstance(getattr(s, "scale", None), dict):
+                s.scale["frac"] = fr
 
 
 class _Entry:

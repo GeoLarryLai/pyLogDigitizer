@@ -143,7 +143,7 @@ def _chain(r: np.ndarray, s: float, rel_tol: float, max_gap: int) -> list[int]:
     return best
 
 
-def regular_rows(rows, rel_tol: float = 0.04, min_spacing: float = 100.0, max_gap: int = 4,
+def regular_rows(rows, rel_tol: float = 0.06, min_spacing: float = 100.0, max_gap: int = 4,
                  sizes=None) -> np.ndarray:
     """Indices of the label lattice in ``rows``: the chain of rows whose consecutive differences
     are ~k * s (k = 1..max_gap, |diff - k*s| <= rel_tol*s*sqrt(k)). The spacing s is chosen
@@ -335,6 +335,45 @@ def choose_labels(depth_col_ink: np.ndarray, row_min: float = 0, edge_trim: int 
     return best[0], best[1], scores
 
 
+def extend_labels(depth_col_ink: np.ndarray, labels: list[dict], row_min: float = 0, row_max: float | None = None,
+                  edge_trim: int = 5, max_gap: int = 4) -> list[dict]:
+    """More labels of the same lattice beyond its ends (an upper / repeat log section whose labels
+    were not picked, e.g. with handwriting next to them): the depth column is cut to the labels'
+    own text column, blobs are found there again and the lattice is walked outwards one label
+    spacing at a time (up to ``max_gap`` missing labels), within ``row_min``..``row_max``.
+    New labels get ``extended=True``. Same coordinates as :func:`choose_labels`."""
+    if len(labels) < 3:
+        return labels
+    t = depth_col_ink[:, edge_trim:-edge_trim] if depth_col_ink.shape[1] > 4 * edge_trim else depth_col_ink
+    row_max = t.shape[0] if row_max is None else row_max
+    x0 = max(0, int(np.median([l["x0"] for l in labels])) - 4); x1 = int(np.median([l["x1"] for l in labels])) + 4
+    h = np.median([l["y1"] - l["y0"] for l in labels]); w = np.median([l["x1"] - l["x0"] for l in labels])
+    try:
+        tc = np.zeros_like(t); tc[:, x0:x1] = t[:, x0:x1]       # keep the sheet width: blob sizes need room
+        cand = [dict(l, extended=True) for l in find_label_blobs(tc)]
+    except Exception:
+        return labels
+    cand = [c for c in cand if 0.7 * h <= c["y1"] - c["y0"] <= 1.35 * h and c["x1"] - c["x0"] <= 1.6 * w + 8
+            and row_min <= c["row"] <= row_max]
+    out = sorted(labels, key=lambda l: l["row"])
+    for step in (-1, 1):
+        while True:
+            end = out[0] if step < 0 else out[-1]
+            near = [l["row"] for l in (out[:4] if step < 0 else out[-4:])]
+            sp = float(np.median(np.abs(np.diff(near))))
+            best = None
+            for c in cand:
+                d = (c["row"] - end["row"]) * step
+                k = round(d / sp)
+                if 1 <= k <= max_gap and abs(d - k * sp) <= 0.06 * sp * np.sqrt(k):
+                    if best is None or (k, abs(d - k * sp)) < best[0]:
+                        best = ((k, abs(d - k * sp)), c)
+            if best is None:
+                break
+            out = [best[1]] + out if step < 0 else out + [best[1]]
+    return out
+
+
 class CalibrationError(ValueError):
     """Depth calibration failed or is implausible; the message says what to check."""
 
@@ -364,6 +403,12 @@ def validate_depth_map(dm: "DepthMap", anchors, residuals_ft, sheet_rows: int, d
         raise CalibrationError(f"depth anchors inconsistent (leave-one-out residual {res:.1f} ft > {max_residual_ft}); "
                                "a label was misread or a splice/repeat section is mixed in")
     return chk
+
+
+def on_lattice(drow: float, sp: float, rel_tol: float = 0.08, max_gap: int = 4) -> bool:
+    """True when a row step is ~k label spacings (k = 1..max_gap, missing labels allowed)."""
+    k = round(abs(drow) / sp) if sp > 0 else 0
+    return 1 <= k <= max_gap and abs(abs(drow) - k * sp) <= rel_tol * sp * np.sqrt(k)
 
 
 def assign_depths(label_rows, first_depth: float, interval: float = 100.0, first_index: int = 0) -> list[tuple[float, float]]:
@@ -439,11 +484,13 @@ def residuals(anchors: list[tuple[float, float]], depth_map: DepthMap | None = N
 
 
 def calibrate_labels(label_rows, heavy_rows, values: list | None = None, first_depth: float | None = None,
-                     interval: float | None = None, line_ft: float | None = None, snap_px: float = 25) -> tuple:
+                     interval: float | None = None, line_ft: float | None = None, snap_px: float = 25,
+                     line_rows=None) -> tuple:
     """Depth map from labels on a lattice. Label values come from OCR reads (``values``, outvoted
     by :func:`infer_label_values`) or, semi-automatically, from ``first_depth`` + ``interval``
     per lattice step. Labels are snapped to ``heavy_rows`` (heavy grid lines) and every heavy line
-    becomes an anchor. Returns (DepthMap, anchors, loo_residuals, info). Raises CalibrationError."""
+    becomes an anchor; a label with no heavy line near snaps to the nearest grid line of
+    ``line_rows`` (all grid lines) within a quarter line spacing. Returns (DepthMap, anchors, loo_residuals, info). Raises CalibrationError."""
     rows = np.asarray(label_rows, float)
     if len(rows) < 3:
         raise CalibrationError(f"only {len(rows)} depth labels on a regular lattice (need 3): the depth column "
@@ -484,32 +531,55 @@ def calibrate_labels(label_rows, heavy_rows, values: list | None = None, first_d
         bad = [v is not None and not g for v, g in zip(values, good)]
         idx = [i for i, g in enumerate(good) if g]
         lo, hi = (idx[0], idx[-1]) if idx else (0, -1)
-        # misreads inside the lattice keep their lattice value; labels before the first
-        # confirmed read are dropped when unread or contradicted (header text, junk blobs),
-        # and trailing repeat-section labels after a gap/contradiction beyond hi are dropped
+        # misreads keep their lattice value (position in the 100-ft sequence), also before the first
+        # and after the last confirmed read; the walk outwards stops at a gap off the lattice or
+        # where two reads agree on a different numbering (a repeat section starting over)
         sp_ok = lattice_spacing(rows)
-        end_i = len(pairs) - 1
-        if hi >= lo:
-            end_i = hi
-            for i in range(hi + 1, len(pairs)):
-                if pairs[i][0] - pairs[i - 1][0] > 1.35 * sp_ok:
+        lo, hi = (lo, hi) if hi >= lo else (0, len(pairs) - 1)
+        def restart(i, j):
+            if j < 0 or j >= len(pairs) or values[i] is None or values[j] is None or not (bad[i] and bad[j]):
+                return False
+            return abs((values[j] - values[i]) - (pairs[j][1] - pairs[i][1])) < 1e-6
+        def walk(start, step):
+            end = start
+            for i in range(start + step, len(pairs) if step > 0 else -1, step):
+                if not on_lattice(pairs[i][0] - pairs[i - step][0], sp_ok):
                     break
-                if values[i] is not None and values[i] >= 100 and values[i] < pairs[i][1] - 1.5 * interval:
+                if restart(i, i + step):
                     break
-                end_i = i
-        ok = [
-            p_ for i, p_ in enumerate(pairs)
-            if i <= end_i and (i >= lo or not (bad[i] or values[i] is None))
-        ]
+                end = i
+            return end
+        lo, end_i = walk(lo, -1), walk(hi, 1)
+        info["n_lattice_filled"] = sum(1 for i in range(lo, end_i + 1) if not good[i])
+        ok = [p_ for i, p_ in enumerate(pairs) if lo <= i <= end_i]
         if len(ok) >= 3:
             info["n_ocr_dropped"] = len(pairs) - len(ok)
-            pairs = ok
         # ``first_depth`` means the first depth number printed below the header: compare it with the
         # first label OCR confirmed, not with lattice index 0 (often header text or a junk blob)
-        if user_first is not None and pairs and abs(user_first - pairs[0][1]) > 1e-6:
-            info["ocr_disagrees_with_first_depth"] = (float(pairs[0][1]), user_first)
+        first_ok = pairs[idx[0]][1] if idx else (pairs[0][1] if pairs else None)
+        if len(ok) >= 3:
+            pairs = ok
+        if user_first is not None and first_ok is not None and abs(user_first - first_ok) > 1e-6:
+            info["ocr_disagrees_with_first_depth"] = (float(first_ok), user_first)
     heavy = np.asarray(heavy_rows, float)
+    # labels are printed a fixed distance from their own heavy line (centred on it, or just below
+    # it): measure that offset over all labels first, then snap each label from there
+    sp_lab = lattice_spacing([p_[0] for p_ in pairs]) if len(pairs) >= 3 else float("nan")
+    off = 0.0
+    if len(heavy) and np.isfinite(sp_lab):
+        dd = [r - heavy[np.argmin(abs(heavy - r))] for r, _ in pairs]
+        hg = np.diff(np.sort(heavy)); hg = float(np.median(hg[hg > 3])) if (hg > 3).any() else sp_lab
+        dd = [x for x in dd if abs(x) <= min(0.2 * sp_lab, 0.25 * hg)]     # unambiguous: well inside a heavy-line step
+        if len(dd) >= 3:
+            off = float(np.median(dd))
+            info["label_line_offset_px"] = round(off, 1)
+    pairs = [(r - off, d) for r, d in pairs]
     anchors = snap_to_lines(pairs, heavy, max_dist=snap_px)
+    lr = np.sort(np.asarray(line_rows if line_rows is not None else [], float))
+    if len(lr) > 3:     # no heavy line near a label (e.g. no bolder 100-ft lines): nearest grid line
+        g = np.diff(lr); g = g[g > 3]
+        near = 0.25 * float(np.median(g)) if len(g) else 0
+        anchors = [snap_to_lines([a], lr, near)[0] if a[0] == p_[0] else a for a, p_ in zip(anchors, pairs)]
     if line_ft is None and len(heavy) > 3:
         line_ft = estimate_line_ft(anchors, heavy)
     if line_ft:

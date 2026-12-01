@@ -40,6 +40,21 @@ class SessionError(ValueError):
     """Wrong order of steps or bad input (message says what to do)."""
 
 
+def one_value_per_row(points, step: float = 1.0, offset: float = 0.0) -> list[tuple[float, float]]:
+    """Drawn points [(row, x), ..] in drawing order -> one x per row (rows ``offset + k * step``), sorted.
+    Every segment between two drawn points is filled row by row, and a later pass over the same rows
+    replaces the earlier one, so backtracking keeps only the last value (a log has one value per depth)."""
+    pts = [(float(r) - offset, float(x)) for r, x in points]
+    out: dict[int, float] = {}
+    if len(pts) == 1:
+        out[int(round(pts[0][0] / step))] = pts[0][1]
+    for (r0, x0), (r1, x1) in zip(pts, pts[1:]):
+        k0, k1 = int(round(r0 / step)), int(round(r1 / step))
+        for k in (range(k0, k1 + 1) if k1 >= k0 else range(k0, k1 - 1, -1)):
+            out[k] = x0 if k1 == k0 else x0 + (k - k0) / (k1 - k0) * (x1 - x0)
+    return [(offset + k * step, out[k]) for k in sorted(out)]
+
+
 class AssistedSession:
     def __init__(self, scan_path, curve: str = "GR", well: str = "", las_path=None, track: str | None = "track1",
                  scale=(0.0, 150.0), scale_type: str = "linear", backup=None, wrap_side: str = "right",
@@ -51,6 +66,7 @@ class AssistedSession:
         self.track = track; self.first_depth = first_depth; self.label_interval = label_interval
         self.use_ocr = use_ocr; self.auto_layout = auto_layout; self.x_range = x_range; self.rows_window = rows
         self.trace_kw = dict(trace_kw or {})
+        self.trace_kw.setdefault("reseed_edge_wraps", True)
         if cost_mode is not None:
             self.trace_kw["cost_mode"] = cost_mode
         if ml_model is not None or ml_model_path is not None:
@@ -72,6 +88,13 @@ class AssistedSession:
         # sheet-row intervals where this curve's ink is hidden under another curve: the trace may run along
         # the covering curve to stay connected, but the values there are null (never another curve's reading)
         self.hidden_intervals: list[tuple[float, float]] = []
+        self.present_intervals: list[tuple[float, float]] = []
+        self.present_intervals_user = False
+        self.print_blocks: list[tuple[float, float]] = []
+        # sheet-row intervals the user said do not wrap around: read on the main scale there
+        self.main_intervals: list[tuple[float, float]] = []
+        # rows the user marked (mark_rows): [row0, row1, "wrapped_right" | "wrapped_left" | "no_curve"]
+        self.marks: list[list] = []
         self.values = None; self.wraps = []
         self.history: list[str] = []
         # guided fixing: guide strokes [[(sheet_row, x_panel), ..], ..], answered check spots, per-edit change log
@@ -129,17 +152,24 @@ class AssistedSession:
     # ------------------------------------------------------------------ depth calibration
     def _auto_depth(self):
         try:
-            # a sheet can hold several log sections (e.g. 2" and 5"): never guess - if the header does not
-            # clearly say which one, it is picked by hand (set_depth_section)
+            # A sheet can hold several log sections (e.g. 2" and 5"): the header's depths pick
+            # one, else the user clicks the section on the scan (set_depth_section). A paired
+            # reference LAS is never used to choose the section or the depth window.
             self.L, (dm, anc, res, checks) = wf._pick_section(self.L, self.track or "track1", self.first_depth,
-                                                              self.label_interval, self.use_ocr, section=self.depth_section)
+                                                              self.label_interval, self.use_ocr, depth_range=None,
+                                                              section=self.depth_section)
             self.dm, self.depth_anchors, self.depth_checks = dm, [(float(r), float(d)) for r, d in anc], checks
             self.depth_source = "auto (" + str(checks.get("source", "labels")) + ")"
             if checks.get("sections"):
                 self.depth_sections = checks["sections"]
+            if checks.get("section_used") is not None:
+                self.depth_section = int(checks["section_used"])
             self.errors.pop("depth", None); self.errors.pop("depth_section", None)
         except wf.SectionChoiceNeeded as e:
+            # several sections and the header does not say which: wait for a click
             self.depth_sections = e.sections
+            self.dm = None
+            self.depth_anchors = []
             self.errors["depth_section"] = str(e)
         except CalibrationError as e:
             self.errors["depth"] = f"CalibrationError: {e} - click >= 2 depth labels and type their depth"
@@ -181,14 +211,19 @@ class AssistedSession:
 
     # ------------------------------------------------------------------ scale
     def set_scale(self, left: float, right: float, scale_type: str = "linear", backup=None,
-                  wrap_side: str = "right", use_hatch: bool | None = None):
+                  wrap_side: str = "right", use_hatch: bool | None = None, frac=...):
         if scale_type not in ("linear", "log"):
             raise SessionError("scale_type must be 'linear' or 'log'")
         if scale_type == "log" and (left <= 0 or right <= 0):
             raise SessionError("log scale needs positive end values")
+        keep_frac = self.scale.get("frac") if isinstance(getattr(self, "scale", None), dict) else None
+        if frac is not ...:
+            from pylogdigitizer.workflows import _norm_scale_frac
+            keep_frac = _norm_scale_frac(frac)
         self.scale = dict(left=float(left), right=float(right), type=scale_type,
                           backup=list(backup) if backup else None, wrap_side=wrap_side,
-                          use_hatch=self.scale["use_hatch"] if use_hatch is None else bool(use_hatch))
+                          use_hatch=self.scale["use_hatch"] if use_hatch is None else bool(use_hatch),
+                          frac=keep_frac)
         if self.T is not None:
             self._update_values()
 
@@ -212,6 +247,7 @@ class AssistedSession:
         r0, r1 = int(max(0, min(r0, r1))), int(min(H, max(r0, r1)))
         if r1 - r0 < 50:
             raise SessionError(f"section rows {r0}-{r1} too short")
+        self._flag_extrapolation(r0, r1)
         if box is not None:
             x0, x1 = sorted(int(round(v)) for v in box)
             x0, x1 = max(0, x0), min(self.ink.shape[1], x1)
@@ -226,10 +262,27 @@ class AssistedSession:
             self.section = dict(kind="track", track=track, rows=[r0, r1], width=w)
             self.pan = self.L.panel(track, (r0, r1), w); self.width = w
         self.T = None; self._prob_map = None; self.anchors = []; self.excluded = []; self.backup_intervals = []; self.values = None; self.wraps = []
-        self.hidden_intervals = []
+        self.hidden_intervals = []; self.main_intervals = []; self.marks = []
+        self.present_intervals = []; self.present_intervals_user = False; self.print_blocks = []
         self.grid_lattice = None; self._pan_raw = None; self.grid_fit = None
         self.strokes = []; self.decisions = []; self.change_log = []; self._undo = []; self._spots = None
         self.history.append("section")
+
+    def _flag_extrapolation(self, r0: float, r1: float):
+        """Depth beyond the first / last depth anchor is extrapolated (last resort): flag it for review
+        when it reaches clearly more than one label step past the anchors (the default section
+        already runs one step past the last label)."""
+        self.errors.pop("depth_extrapolated", None)
+        a = sorted(self.depth_anchors or [])
+        if self.dm is None or len(a) < 2:
+            return
+        lr = self.L.label_rows if self.L is not None and len(self.L.labels) >= 3 else []
+        step = float(np.median(np.diff(lr))) if len(lr) >= 3 else 100 * self.dm.px_per_ft
+        past = max(a[0][0] - r0, r1 - a[-1][0], 0.0)
+        if past > 1.25 * step:
+            self.errors["depth_extrapolated"] = (f"depth is extrapolated up to {past / self.dm.px_per_ft:.0f} ft past the "
+                                                 f"depth labels ({a[0][1]:.0f}-{a[-1][1]:.0f} ft) - check depth there "
+                                                 "or add depth anchors")
 
     # ------------------------------------------------------------------ calibration editing (Stage 2)
     def adjust_track_edges(self, left_dx: float = 0.0, right_dx: float = 0.0):
@@ -381,10 +434,33 @@ class AssistedSession:
         if self.pan is None:
             raise SessionError("select a section first (set_section: track or box)")
 
+    def _attach_legend_styles(self, tkw: dict) -> None:
+        """If the track header has two or more sample lines, pass them as ``legend`` (width,
+        solid/dashed/dotted, colour). One sample or a missing header: leave unset so body
+        clustering (or a single-curve skip) is used."""
+        if self.L is None or not self.track:
+            return
+        try:
+            from pylogdigitizer.line_styles import read_swatch_styles
+            box = next((t for t in self.tracks() if t["name"] == self.track), None)
+            ink = self.ink if self.ink is not None else getattr(self.L, "ink", None)
+            if box is None or ink is None:
+                return
+            sw = read_swatch_styles(ink, box["left"], box["right"])
+            if len(sw) >= 2:
+                tkw["legend"] = sw
+        except Exception:
+            return
+
     def auto_trace(self, seed: tuple[float, float] | None = None, anchors_panel: list | None = None,
-                   excluded: list | None = None, strokes: list | None = None):
-        """Trace the whole section. ``seed`` = (sheet_row, sheet_x) click on the curve (becomes the
-        first anchor). ``anchors_panel`` = saved anchors [(sheet_row, x_panel)] to replay."""
+                   excluded: list | None = None, strokes: list | None = None, skip_empty: bool = True):
+        """Trace the section. ``seed`` = (sheet_row, sheet_x) click on the curve (becomes the
+        first anchor). ``anchors_panel`` = saved anchors [(sheet_row, x_panel)] to replay.
+        ``skip_empty`` (default on): find depth intervals where a curve is actually drawn and
+        trace each one independently, start to end. Gaps, blank stretches, and printed text /
+        header / legend blocks are not traced (NaN). Never one continuous line across the
+        whole section. User-edited intervals are kept until re-detect. A reference LAS is
+        never used to find the intervals."""
         self._need_section()
         r0 = self.section["rows"][0]
         anc = [tuple(map(float, a)) for a in (anchors_panel or [])]
@@ -392,27 +468,129 @@ class AssistedSession:
             anc.append((float(seed[0]), float(self.sheet_to_panel(seed[0], seed[1]))))
         ppf = self.dm.px_per_ft if self.dm is not None else None
         tkw = dict(self.trace_kw)
+        tkw.setdefault("reseed_edge_wraps", True)
         if self._prob_map is not None and tkw.get("cost_mode", "conventional") != "conventional":
             tkw.setdefault("prob_map", self._prob_map)
+        if tkw.get("use_style", True) and tkw.get("legend") is None:
+            self._attach_legend_styles(tkw)
         nc = int(tkw.pop("n_curves", 1) or 1); pick = tkw.pop("pick", "auto")
-        if nc > 1:   # several curves in the track: trace each, keep ``pick`` (index or "auto")
+        def _trace(pan, row0, **kw):
+            if nc > 1:
+                return ct.trace_multi(pan, row0, n_curves=nc, pick=pick, **kw)
+            return ct.trace_track(pan, row0, **kw)
+        if skip_empty:
+            from pylogdigitizer.curve_presence import trace_skipping_gaps
+            use_user = bool(self.present_intervals_user and self.present_intervals)
+            panel_ivs = None
+            if use_user:
+                panel_ivs = [(int(round(a - r0)), int(round(b - r0))) for a, b in self.present_intervals]
+            self.T = trace_skipping_gaps(_trace, self.pan, r0, px_per_ft=ppf, intervals=panel_ivs,
+                                         anchors_px=anc or None, **tkw)
+            if not use_user:
+                self.present_intervals = [tuple(iv) for iv in (self.T.get("present_intervals") or [])]
+                self.present_intervals_user = False
+                pres = self.T.get("presence") or {}
+                self.print_blocks = [(float(r0 + a), float(r0 + b)) for a, b in (pres.get("print_blocks") or [])]
+            # user-edited intervals are kept as given; each is still traced on its own
+        elif nc > 1:   # several curves in the track: trace each, keep ``pick`` (index or "auto")
             self.T = ct.trace_multi(self.pan, r0, n_curves=nc, pick=pick, px_per_ft=ppf, anchors_px=anc or None, **tkw)
+            self.present_intervals = []; self.present_intervals_user = False; self.print_blocks = []
         else:
             self.T = ct.trace_track(self.pan, r0, px_per_ft=ppf, anchors_px=anc or None, **tkw)
+            self.present_intervals = []; self.present_intervals_user = False; self.print_blocks = []
         if "prob_map" in self.T:
             self._prob_map = self.T["prob_map"]
-        self.T["cost0"] = self.T["cost"].copy(); self.excluded_ids = []
+        if "cost" in self.T:
+            self.T["cost0"] = self.T["cost"].copy()
+        self.excluded_ids = []
         self.anchors = sorted(anc)
         self.excluded = []; self._spots = None
         self.strokes = [[(float(r), float(x)) for r, x in st] for st in (strokes or []) if len(st) >= 2]
-        for e in excluded or []:
-            self._exclude(e)
-        if self.excluded or self.strokes or (self.prefer_stroke and self.anchors):
-            self._rebuild_cost(); self._retrace_rows(0, len(self.T["path_padded"]) - 1)
-        if seed is not None or anchors_panel:
-            self.anchors = [self._snapped(a) if 0 <= a[1] < self.width else a for a in self.anchors]
+        if "cost" in self.T:
+            for e in excluded or []:
+                self._exclude(e)
+            if self.excluded or self.strokes or (self.prefer_stroke and self.anchors):
+                self._rebuild_cost(); self._retrace_rows(0, len(self.T["path_padded"]) - 1)
+            if seed is not None or anchors_panel:
+                self.anchors = [self._snapped(a) if 0 <= a[1] < self.width else a for a in self.anchors]
         self._update_values(); self.history.append("auto_trace")
         return self
+
+    def _clip_sheet_intervals(self, intervals) -> list[tuple[float, float]]:
+        r0, r1 = (float(v) for v in self.section["rows"])
+        out = []
+        for iv in intervals or []:
+            a, b = float(iv[0]), float(iv[1])
+            if b < a:
+                a, b = b, a
+            a, b = max(r0, a), min(r1, b)
+            if b - a >= 8:
+                out.append((a, b))
+        out.sort()
+        merged = []
+        for a, b in out:
+            # overlap is merged; two bands that only meet at an endpoint (a split) stay split
+            if merged and a < merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+        return merged
+
+    def set_present_intervals(self, intervals, *, user: bool = True, retrace: bool = True):
+        """Replace the present depth bands (sheet rows) and, by default, retrace each one
+        independently. ``user=True`` keeps these bands on later retraces until re-detect."""
+        self._need_section()
+        self.present_intervals = self._clip_sheet_intervals(intervals)
+        self.present_intervals_user = bool(user)
+        if retrace:
+            return self.auto_trace(anchors_panel=self.anchors or None, excluded=self.excluded or None,
+                                   strokes=self.strokes or None)
+        if self.T is not None:
+            self._null_outside_present(); self._update_values()
+        return self
+
+    def split_present_interval(self, row, retrace: bool = True):
+        """Split the present band that contains ``row`` at that sheet row."""
+        row = float(row)
+        nxt = []
+        for a, b in self.present_intervals:
+            if a < row < b and (row - a) >= 8 and (b - row) >= 8:
+                nxt.extend([(a, row), (row, b)])
+            else:
+                nxt.append((a, b))
+        return self.set_present_intervals(nxt, user=True, retrace=retrace)
+
+    def merge_present_at(self, row, retrace: bool = True):
+        """Merge the two present bands on either side of a gap that contains ``row``."""
+        row = float(row)
+        ivs = list(self.present_intervals)
+        for i in range(len(ivs) - 1):
+            if ivs[i][1] <= row <= ivs[i + 1][0]:
+                nxt = ivs[:i] + [(ivs[i][0], ivs[i + 1][1])] + ivs[i + 2:]
+                return self.set_present_intervals(nxt, user=True, retrace=retrace)
+        return self
+
+    def punch_present_gap(self, row0, row1, retrace: bool = True):
+        """Mark sheet rows ``row0..row1`` as no-curve (a gap) and retrace the remaining bands."""
+        a, b = sorted((float(row0), float(row1)))
+        nxt = []
+        # the marked stretch is inclusive: its endpoints are in the gap, not in a band
+        eps = 0.51
+        for p0, p1 in self.present_intervals:
+            if b < p0 or a > p1:
+                nxt.append((p0, p1)); continue
+            if p0 < a:
+                nxt.append((p0, a - eps))
+            if b < p1:
+                nxt.append((b + eps, p1))
+        return self.set_present_intervals(nxt, user=True, retrace=retrace)
+
+    def redetect_present_intervals(self):
+        """Clear user band edits, detect present intervals from the scan again, and retrace."""
+        self.present_intervals_user = False
+        self.present_intervals = []
+        return self.auto_trace(anchors_panel=self.anchors or None, excluded=self.excluded or None,
+                               strokes=self.strokes or None)
 
     def _dp(self, sheet_row) -> int:
         T = self.T
@@ -585,9 +763,15 @@ class AssistedSession:
         return self
 
     def retrace_all(self):
-        """Global re-trace of the whole section with all current anchors and exclusions."""
-        if self.T is None:
-            return self.auto_trace()
+        """Re-trace each present interval independently with the current anchors and exclusions.
+
+        Gaps and printed-text blocks stay untraced (NaN). If the stitched trace has no cost map
+        yet, this falls back to :meth:`auto_trace` (still per interval, never one line across
+        the whole section).
+        """
+        if self.T is None or "path_padded" not in self.T or "cost" not in self.T or "params" not in self.T:
+            return self.auto_trace(anchors_panel=self.anchors or None, excluded=self.excluded or None,
+                                   strokes=self.strokes or None)
         self._retrace_rows(0, len(self.T["path_padded"]) - 1); self.history.append("retrace_all")
 
     def exclude_stroke(self, row: float, x: float, panel_x: bool = False, radius_px: int = 10):
@@ -625,18 +809,80 @@ class AssistedSession:
     def _retrace_around(self, sheet_row: float, window_ft: float):
         self._retrace_rows(*self._window_rows(sheet_row, window_ft))
 
+    def _uses_present_bands(self) -> bool:
+        """True when this trace was built per present interval (or the user edited the bands)."""
+        return bool(self.present_intervals or self.present_intervals_user or (self.T or {}).get("_presence_stitched"))
+
+    def _present_dp_ranges(self):
+        """DP-row ranges of the present intervals, or the whole path if presence is not in use."""
+        h = len(self.T["path_padded"])
+        if not self._uses_present_bands():
+            return [(0, h - 1)]
+        if not self.present_intervals:
+            return []
+        rows = np.asarray(self.T["rows"], float)
+        out = []
+        for a, b in self.present_intervals:
+            i0 = int(np.searchsorted(rows, a, side="left"))
+            i1 = int(np.searchsorted(rows, b, side="right")) - 1
+            if i1 >= i0:
+                out.append((i0, i1))
+        return out
+
+    def _null_outside_present(self):
+        """Force every gap / print-block sample to NaN; those rows are not a trace."""
+        if self.T is None or not self._uses_present_bands():
+            return
+        rows = np.asarray(self.T["rows"], float)
+        keep = np.zeros(len(rows), bool)
+        for a, b in self.present_intervals:
+            keep |= (rows >= a) & (rows <= b)
+        if self.T.get("null") is None:
+            # finish_trace does not set null: present rows stay valid, gaps stay empty
+            null = ~keep
+        else:
+            null = np.asarray(self.T["null"], bool).copy()
+            null[~keep] = True
+        self.T["null"] = null
+        x = np.asarray(self.T["x"], float).copy(); x[~keep] = np.nan; self.T["x"] = x
+        if self.T.get("x_unwrapped") is not None:
+            xu = np.asarray(self.T["x_unwrapped"], float).copy(); xu[~keep] = np.nan; self.T["x_unwrapped"] = xu
+
     def _retrace_rows(self, a: int, b: int):
-        """Re-run the DP tracer on DP rows a..b with all anchors inside; the window ends are pinned to
-        the current path (unless at the section ends) so nothing outside moves."""
+        """Re-run the DP tracer on DP rows a..b, split at present-interval boundaries.
+
+        Each present interval is traced on its own. The window ends are pinned to the current
+        path (unless at the section ends) so nothing outside the window moves. Gaps stay null.
+        """
+        ranges = []
+        for ia, ib in self._present_dp_ranges():
+            aa, bb = max(int(a), ia), min(int(b), ib)
+            if bb >= aa:
+                ranges.append((aa, bb))
+        if not ranges:
+            self._null_outside_present(); self._update_values()
+            return
+        for aa, bb in ranges:
+            self._retrace_row_span(aa, bb)
+        self._null_outside_present()
+        self._update_values()
+
+    def _retrace_row_span(self, a: int, b: int):
+        """Re-run the DP tracer on one contiguous DP-row span."""
         T = self.T; P = T["path_padded"].copy(); h = len(P)
-        cons = [(self._dp(r) - a, self._dpx(x)) for r, x in self.anchors if a <= self._dp(r) <= b]
+        ends = [p for st in self.strokes for p in (st[0], st[-1])]    # drawn fixes: the path joins their ends
+        cons = [(self._dp(r) - a, self._dpx(x)) for r, x in ends + list(self.anchors) if a <= self._dp(r) <= b]
         if a > 0 and not any(c[0] == 0 for c in cons):
             cons.append((0, float(P[a])))
         if b < h - 1 and not any(c[0] == b - a for c in cons):
             cons.append((b - a, float(P[b])))
         p = T["params"]
+        labs = T["labels"][a:b + 1] if T.get("labels") is not None else None
         sub = ct.trace(T["cost"][a:b + 1], max_step=p["max_step"], smooth=p["smooth"], seg_weight=p["seg_weight"],
-                       anchors=cons, anchor_tol=1, labels=T["labels"][a:b + 1], switch_cost=p["switch_cost"], use=p["use"])
+                       anchors=cons, anchor_tol=1, labels=labs, switch_cost=p["switch_cost"], use=p["use"],
+                       paper_jump=p.get("paper_jump", 0.0), paper_free=p.get("paper_free", 0))
+        if T.get("wrapped") is not None:     # rows the re-trace moved are read on the main scale again
+            T["wrapped"] = np.array(T["wrapped"], bool); T["wrapped"][a:b + 1] &= np.asarray(sub) == P[a:b + 1]
         P[a:b + 1] = sub
         self._set_path(P)
         self.last_retrace = dict(dp_rows=(int(a), int(b)), sheet_rows=(float(T["rows"][a]), float(T["rows"][b])))
@@ -644,11 +890,22 @@ class AssistedSession:
     def _set_path(self, P):
         T = self.T
         p = T["params"]
-        keep = {self._dp(r): float(x) for r, x in self.anchors} or None     # pins set x, ink or not
+        keep = {}                     # drawn fixes replace their rows (the later one wins), then pins set x, ink or not
+        for st in self.strokes:
+            keep.update({self._dp(r): float(x) for r, x in st})
+        keep.update({self._dp(r): float(x) for r, x in self.anchors})
+        keep = keep or None
         N = ct.finish_trace(T["cost"], P, T["row0"], T["fy"], T["fx"], T["pad"], p["edge_frac"],
                             centreline=p.get("centreline", True), line_neutral=p.get("line_neutral", 0.85),
                             min_cost_centre=p.get("min_cost_centre", True), keep=keep)
-        for k_extra in ("prob_map", "ml_conf", "cost_conv", "cost_mode", "_v61", "_rel_x", "_hatch_rows", "_hatch_rows_key"):
+        if p.get("refine") and T.get("traced_panel") is not None:   # same 1-px last pass as the auto trace
+            N = ct.refine_trace(N, T["traced_panel"], p.get("px_per_ft"), T.get("grid_cols", ()),
+                                raw=self.pan)
+            for k, xv in (keep or {}).items():                         # pins and drawn fixes stay exact
+                if 0 <= k < len(N["x"]):
+                    N["x"][k] = xv; N["null"][k] = False
+        for k_extra in ("prob_map", "ml_conf", "cost_conv", "cost_mode", "_v61", "_rel_x", "_hatch_rows", "_hatch_rows_key", "wrapped",
+                        "traced_panel", "depth_line_rows", "grid_cols", "presence", "present_intervals", "_presence_stitched"):
             if k_extra in T:
                 N[k_extra] = T[k_extra]
         N.update(labels=T["labels"], params=T["params"], cost0=T.get("cost0", T["cost"])); self.T = N
@@ -656,8 +913,23 @@ class AssistedSession:
 
     def _update_values(self):
         s = self.scale
+        p = (self.T or {}).get("params") or {}
+        wrap = p.get("wrap") if p.get("wrap") in ("right", "left") else (s.get("wrap_side") if s else None)
+        flag = p["reseed_edge_wraps"] if "reseed_edge_wraps" in p else self.trace_kw.get("reseed_edge_wraps", True)
+        if (flag and wrap in ("right", "left")
+                and self.T is not None and self.T.get("wrapped") is not None and self.pan is not None):
+            ppf = self.dm.px_per_ft if self.dm is not None else p.get("px_per_ft")
+            self.T = ct.reseed_opposite_edge_wraps(self.T, self.pan, wrap, px_per_ft=ppf)
+        if self.T.get("wrapped") is not None:     # the user's "no, it does not wrap here" answers
+            rows = self.T["rows"]; m = np.zeros(len(rows), bool)
+            for r0, r1 in self.main_intervals:
+                m |= (rows >= r0) & (rows <= r1)
+            self.T["wrapped"] = np.asarray(self.T["wrapped"], bool) & ~m
+        from pylogdigitizer.curve_tracing import apply_off_ink_null
+        apply_off_ink_null(self.T)
         self.values, self.wraps = wf.trace_to_values(self.pan, self.T, self.width, (s["left"], s["right"]), s["type"],
-                                                     s["backup"], s["wrap_side"], s["use_hatch"])
+                                                     s["backup"], s["wrap_side"], s["use_hatch"],
+                                                     wrap_tol_div=self.trace_kw.get("wrap_tol_div"))
         if self.backup_intervals and s["backup"]:
             mk = sc.log_scale if s["type"] == "log" else sc.linear_scale
             bm = mk(0, self.width, *s["backup"]); rows = self.T["rows"]; v = np.array(self.values, float)
@@ -665,11 +937,79 @@ class AssistedSession:
                 m = (rows >= r0) & (rows <= r1) & ~(self.T["off_left"] | self.T["off_right"])
                 v[m] = bm(self.T["x"][m])
             self.values = v
+        if self.T.get("null") is not None:          # "no curve here" stretches of the trace: null
+            self.values = np.where(self.T["null"], np.nan, np.asarray(self.values, float))
         if self.hidden_intervals:
             rows = self.T["rows"]; v = np.array(self.values, float)
             for r0, r1 in self.hidden_intervals:
                 v[(rows >= r0) & (rows <= r1)] = np.nan
             self.values = v
+        if self.marks:
+            self._apply_marks()
+
+    MARKS = ("wrapped_right", "wrapped_left", "no_curve")
+
+    def mark_rows(self, row0: float, row1: float, kind: str):
+        """Mark sheet rows row0..row1 by hand: "wrapped_right" (the curve went past the right edge and
+        is drawn back from the left: one scale width is added), "wrapped_left" (past the left edge:
+        one width subtracted) or "no_curve" (no curve here: null). Where the trace was parked
+        off-scale in a wrapped stretch it is put back on the ink first. Later marks win."""
+        if kind not in self.MARKS:
+            raise SessionError(f"mark must be one of {', '.join(self.MARKS)}")
+        a, b = sorted((float(row0), float(row1)))
+        self.marks = self.marks + [[a, b, kind]]
+        if self.T is not None:
+            self._update_values()
+        self.history.append("mark_" + kind)
+
+    def clear_marks(self):
+        self.marks = []
+        if self.T is not None:
+            self._update_values()
+
+    def _apply_marks(self):
+        """Values of the marked rows: one scale width further out (wrapped) or null (no curve)."""
+        T = self.T; s = self.scale; rows = np.asarray(T["rows"], float); W = self.width
+        v = np.array(self.values, float); x = np.asarray(T["x"], float)
+        mk = sc.log_scale if s["type"] == "log" else sc.linear_scale
+        main = mk(0, W, s["left"], s["right"])
+        auto = np.asarray(T["wrapped"], bool) if T.get("wrapped") is not None else np.zeros(len(rows), bool)
+        clean = T.get("traced_panel")
+        for a, b, kind in self.marks:
+            m = (rows >= a) & (rows <= b)
+            if kind == "no_curve":
+                v[m] = np.nan
+                continue
+            sgn = 1.0 if kind == "wrapped_right" else -1.0
+            if clean is not None:                     # parked rows: back onto the ink (continuous line)
+                x = self._reread_parked(np.flatnonzero(m), np.asarray(clean, bool), sgn)
+            m &= ~auto                                # the tracer already read these on the backup scale
+            base = main(x[m])
+            if s["type"] == "log":
+                v[m] = base * (s["right"] / s["left"]) ** sgn
+            else:
+                v[m] = base + sgn * (s["right"] - s["left"])
+        self.values = v
+
+    def _reread_parked(self, ks, clean, sgn, max_jump: float = 0.4):
+        T = self.T; x = np.array(T["x"], float); W = clean.shape[1]          # copies: undo keeps the old ones
+        offl, offr = np.array(T["off_left"], bool), np.array(T["off_right"], bool)
+        if not len(ks):
+            return x
+        prev = x[ks[0] - 1] if ks[0] > 0 else x[ks[0]]
+        for k in ks:
+            if not (offl[k] or offr[k]):
+                prev = x[k] + sgn * W; continue          # inside the marked stretch: wrapped
+            r = int(np.clip(T["rows"][k] - T["row0"], 0, len(clean) - 1)); row = clean[r]
+            d = np.diff(np.r_[0, row.astype(np.int8), 0]); c = (np.flatnonzero(d == 1) + np.flatnonzero(d == -1)) / 2.0
+            if not len(c):
+                continue
+            u = c + sgn * W                              # the wrapped pieces, one width further out
+            j = int(np.argmin(np.abs(u - prev)))
+            if abs(u[j] - prev) <= max_jump * W:
+                x[k] = c[j]; offl[k] = offr[k] = False; prev = u[j]
+        T["x"], T["off_left"], T["off_right"] = x, offl, offr
+        return x
 
     def set_backup_interval(self, row0: float, row1: float):
         """Mark sheet rows row0..row1 as "curve drawn on the backup scale here" (the curve wrapped and
@@ -713,7 +1053,8 @@ class AssistedSession:
         return dict(anchors=list(self.anchors), anchor_window_ft=dict(self.anchor_window_ft), excluded=list(self.excluded),
                     excluded_ids=list(self.excluded_ids), strokes=[list(s) for s in self.strokes],
                     decisions=[dict(d) for d in self.decisions], backup_intervals=list(self.backup_intervals),
-                    hidden_intervals=list(self.hidden_intervals), path=self.T["path_padded"].copy(), n_log=len(self.change_log), circles=list(getattr(self, "circles", [])),
+                    hidden_intervals=list(self.hidden_intervals), main_intervals=list(self.main_intervals),
+                    marks=[list(m) for m in self.marks], wrapped=None if self.T.get("wrapped") is None else np.array(self.T["wrapped"], bool), path=self.T["path_padded"].copy(), n_log=len(self.change_log), circles=list(getattr(self, "circles", [])),
                     nodes=list(getattr(self, "nodes", [])))
 
     def _edit(self, label: str, fn):
@@ -733,6 +1074,10 @@ class AssistedSession:
         for k in ("anchors", "anchor_window_ft", "excluded", "excluded_ids", "strokes", "decisions", "backup_intervals"):
             setattr(self, k, snap[k])
         self.hidden_intervals = list(snap.get("hidden_intervals", []))
+        self.main_intervals = list(snap.get("main_intervals", []))
+        self.marks = [list(m) for m in snap.get("marks", [])]
+        if snap.get("wrapped") is not None:
+            self.T["wrapped"] = snap["wrapped"].copy()
         self.circles = list(snap.get("circles", [])); self.nodes = list(snap.get("nodes", []))
         del self.change_log[snap["n_log"]:]
         self._rebuild_cost(); self._set_path(snap["path"]); self._spots = None
@@ -806,7 +1151,8 @@ class AssistedSession:
                 cons.append((c - a, cx))
             p = T["params"]
             sub = ct.trace(cost, max_step=p["max_step"], smooth=p["smooth"], seg_weight=p["seg_weight"], anchors=cons,
-                           anchor_tol=1, labels=T["labels"][a:b + 1], switch_cost=p["switch_cost"], use=p["use"])
+                           anchor_tol=1, labels=T["labels"][a:b + 1], switch_cost=p["switch_cost"], use=p["use"],
+                       paper_jump=p.get("paper_jump", 0.0), paper_free=p.get("paper_free", 0))
             P[a:b + 1] = sub; self._set_path(P); self._update_values()
             self.circles = getattr(self, "circles", []) + [(float(row), float(xp), float(radius_px), bool(through))]
             self.last_retrace = dict(dp_rows=(int(a), int(b)), sheet_rows=(float(T["rows"][a]), float(T["rows"][b])))
@@ -863,15 +1209,18 @@ class AssistedSession:
         return self._edit("move", f)
 
     def add_stroke(self, points, panel_x: bool = False):
-        """Guide stroke: [(row, x), ..] dragged along a hard stretch of the curve; the tracer stays
-        within a few px of it there (soft: pins still win). Re-traces the rows it spans."""
+        """Drawn fix: [(row, x), ..] in drawing order. It replaces the curve over the rows it spans, one
+        value per row (going back over rows keeps the last pass); pins inside those rows are dropped.
+        Re-traces a little around it so the curve joins its ends."""
         if self.T is None:
             self.auto_trace()
         pts = [(float(r), float(x) if panel_x else float(self.sheet_to_panel(r, x))) for r, x in points]
         if len(pts) < 2 or len({self._dp(r) for r, _ in pts}) < 2:
             raise SessionError("drag the stroke along the curve (at least a few pixels up or down)")
-        pts = sorted(pts)
+        fy = float(self.T["fy"]); pts = one_value_per_row(pts, fy, self.T["row0"] + 0.5 * fy)   # DP row centres
         def f():
+            k0, k1 = self._dp(pts[0][0]), self._dp(pts[-1][0])
+            self.anchors = [a for a in self.anchors if not k0 <= self._dp(a[0]) <= k1]
             self.strokes.append(pts); self._rebuild_cost()
             ks = [self._dp(r) for r, _ in pts]; h = len(self.T["path_padded"]); m = 10
             self._retrace_rows(max(0, min(ks) - m), min(h - 1, max(ks) + m))
@@ -895,7 +1244,8 @@ class AssistedSession:
         C2 = C + np.where(np.abs(np.arange(w)[None, :] - P[:, None]) <= band, 0.6, 0.0)
         cons = [(self._dp(r), self._dpx(x)) for r, x in self.anchors]
         return ct.trace(C2, max_step=p["max_step"], smooth=p["smooth"], seg_weight=p["seg_weight"], anchors=cons or None,
-                        anchor_tol=1, labels=T["labels"], switch_cost=p["switch_cost"], use=p["use"])
+                        anchor_tol=1, labels=T["labels"], switch_cost=p["switch_cost"], use=p["use"],
+                       paper_jump=p.get("paper_jump", 0.0), paper_free=p.get("paper_free", 0))
 
     def _col_to_panel(self, col: float) -> float:
         T = self.T; ncol = T["cost"].shape[1]
@@ -908,7 +1258,8 @@ class AssistedSession:
     def check_spots(self, max_gap: float = 0.25, max_spots: int = 30) -> list[dict]:
         """Places worth a look, with a plain-language question and the candidates:
         'crossover' = an almost equally good other line runs elsewhere here (crossing / touching curves);
-        'wrap' = the trace leaves the track (off-scale); 'hidden' = a :attr:`hidden_intervals` stretch, written as
+        'wrap' = the trace leaves the track (off-scale); 'wrapped' = the trace followed the curve over the
+        edge onto its wrapped part (read on the backup scale; "main" answers undo that); 'hidden' = a :attr:`hidden_intervals` stretch, written as
         null (always listed until answered). Answered spots are not asked again.
         Also sets ``disagreement`` (px per DP row, 0 = no doubt) used to highlight the trace."""
         if self._spots is not None:
@@ -953,6 +1304,18 @@ class AssistedSession:
             spots.append(dict(kind="wrap", k0=int(a), k1=int(b), k=int(k), score=(b - a) * fy / ppf,
                               question=f"The trace runs off the {'right' if right else 'left'} edge here. Does the real curve leave the track?",
                               choices=ch))
+        if T.get("wrapped") is not None:          # stretches the tracer followed over the edge (wrap-around)
+            right = (self.scale.get("wrap_side") or "right") == "right"
+            for a, b in sw.detect_wraps(np.asarray(T["wrapped"], bool), 1):
+                if seen(a, b):
+                    continue
+                k = (a + b) // 2
+                spots.append(dict(kind="wrapped", k0=int(a), k1=int(b), k=int(k), score=1e5 + (b - a) * fy / ppf,   # always listed
+                                  question=f"The curve goes off the {'right' if right else 'left'} edge here and comes back in at "
+                                           "the other edge (it wraps around), so these depths are read on the backup scale. Right?",
+                                  choices=[dict(id="wrapped", label="Yes - it wraps around (read on the backup scale)",
+                                                x_panel=float(T["x"][k]), current=True),
+                                           dict(id="main", label="No - read it on the main scale", x_panel=float(T["x"][k]), current=False)]))
         rows_dp = T["rows"]
         for r0, r1 in self.hidden_intervals:
             ii = np.flatnonzero((rows_dp >= r0) & (rows_dp <= r1))
@@ -991,6 +1354,13 @@ class AssistedSession:
                     self._update_values()
                 self.decisions.append(dec)
             return self._edit("answer", g)
+        if sp["kind"] == "wrapped" and choice in ("wrapped", "main"):
+            def w():
+                if choice == "main":      # the user says it does not wrap here: main scale
+                    self.main_intervals = sorted(self.main_intervals + [(sp["row0"], sp["row1"])])
+                    self._update_values()
+                self.decisions.append(dec)
+            return self._edit("answer", w)
         if choice == "skip":
             return self._edit("answer", lambda: self.decisions.append(dec))
         c = next((c for c in sp["choices"] if c["id"] == choice), None)
@@ -1011,6 +1381,26 @@ class AssistedSession:
         return dict(depth=self.dm(self.T["rows"]), value=np.asarray(self.values, float), conf=self.T["conf"],
                     rows=self.T["rows"], x_panel=self.T["x"], off_scale=self.T["off_left"] | self.T["off_right"])
 
+    def _drawn_T(self) -> dict:
+        """``T`` with the rows the value rules write as null (flat along a track edge, see
+        ``workflows.clip_to_null``) marked null too, so the drawn line breaks where the LAS is empty."""
+        T = self.T
+        if self.dm is None or T.get("x") is None:
+            return T
+        from pylogdigitizer.workflows import color_curve_values
+        v0 = np.asarray(self.values, float)
+        vv = np.asarray(color_curve_values(self)[1], float)
+        if len(vv) != len(v0):
+            return T
+        drop = np.isfinite(v0) & ~np.isfinite(vv)
+        if not drop.any():
+            return T
+        nul = np.zeros(len(v0), bool)
+        if T.get("null") is not None:
+            old = np.asarray(T["null"], bool)[:len(v0)]
+            nul[:len(old)] = old
+        return dict(T, null=nul | drop)
+
     def overlay(self, row_range=None, max_points: int = 6000) -> dict:
         """Trace polyline in sheet coords (decimated), anchors and depth anchors - for drawing."""
         out = dict(anchors=[], depth_anchors=[list(a) for a in self.depth_anchors], trace=[], section=self.section)
@@ -1024,6 +1414,33 @@ class AssistedSession:
         rr = rows[i0:i1:st]; xs = self.panel_to_sheet(rr, xp[i0:i1:st])
         off = (self.T["off_left"] | self.T["off_right"])[i0:i1:st]; cf = self.T["conf"][i0:i1:st]
         out["trace"] = [[round(float(a), 1), round(float(b), 1), int(o), round(float(c), 2)] for a, b, o, c in zip(rr, xs, off, cf)]
+        # the curve as drawn: the traced ink path, main and backup-scale pieces, broken at path
+        # breaks and null rows (what the overlay draws; ``trace`` stays the per-row values)
+        out["path"] = []
+        for ln in ct.ink_path_lines(self._drawn_T()):
+            m = np.ones(len(ln["rows"]), bool)
+            if row_range:
+                m = (ln["rows"] >= row_range[0]) & (ln["rows"] < row_range[1])
+            if m.sum() < 2:
+                continue
+            r = ln["rows"][m]; xs_ = self.panel_to_sheet(r, ln["x"][m])
+            out["path"].append(dict(backup=ln["backup"], pts=[[round(float(a), 1), round(float(b), 1)] for a, b in zip(r, xs_)]))
+        # curve anchors: runs of rows where the trace sits on the curve's own ink and guides the
+        # ink path (at least ``min_run`` samples); drawn under the path, display only
+        out["anchors_ink"] = []
+        g = self.T.get("guide")
+        if g is not None:
+            g = np.asarray(g, bool)[:len(rows)].copy()
+            g &= np.isfinite(np.asarray(xp, float)[:len(g)])
+            min_run = 5
+            d = np.diff(np.r_[0, g.astype(np.int8), 0])
+            for a, b in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)):
+                if b - a < min_run or b <= i0 or a >= i1:
+                    continue
+                a, b = max(a, i0), min(b, i1)
+                sk = max(1, (b - a) // 200)
+                r = rows[a:b:sk]; xs_ = self.panel_to_sheet(r, xp[a:b:sk])
+                out["anchors_ink"].append([[round(float(u), 1), round(float(v), 1)] for u, v in zip(r, xs_)])
         cands = self.T.get("candidates") or []
         if len(cands) > 1:   # other curves in the track (n_curves > 1), drawn for the candidate picker
             out["candidates"] = []
@@ -1038,6 +1455,11 @@ class AssistedSession:
         out["excluded"] = [[r, float(self.panel_to_sheet(r, x)), x] for r, x in self.excluded]
         out["backup_intervals"] = [list(a) for a in self.backup_intervals]
         out["hidden_intervals"] = [list(a) for a in self.hidden_intervals]
+        out["main_intervals"] = [list(a) for a in self.main_intervals]
+        out["present_intervals"] = [list(a) for a in self.present_intervals]
+        out["present_intervals_user"] = bool(self.present_intervals_user)
+        out["print_blocks"] = [list(a) for a in self.print_blocks]
+        out["marks"] = [list(m) for m in self.marks]
         out["strokes"] = [[[r, float(self.panel_to_sheet(r, x))] for r, x in st] for st in self.strokes]
         return out
 
@@ -1093,6 +1515,11 @@ class AssistedSession:
                     section=self.section, calibration=self.calibration(), anchors=[list(a) for a in self.anchors],
                     excluded=[list(a) for a in self.excluded], backup_intervals=[list(a) for a in self.backup_intervals],
                     hidden_intervals=[list(a) for a in self.hidden_intervals],
+                    main_intervals=[list(a) for a in self.main_intervals],
+                    present_intervals=[list(a) for a in self.present_intervals],
+                    present_intervals_user=bool(self.present_intervals_user),
+                    print_blocks=[list(a) for a in self.print_blocks],
+                    marks=[list(m) for m in self.marks],
                     strokes=[[list(p) for p in st] for st in self.strokes], decisions=self.decisions,
                     trace_kw=self.trace_kw, edge_edits=[list(e) for e in getattr(self, "edge_edits", [])],
                     circles=[list(c) for c in getattr(self, "circles", [])],
@@ -1141,6 +1568,11 @@ class AssistedSession:
             s.set_section(track=sec["track"], rows=sec["rows"])
         s.backup_intervals = [tuple(x) for x in d.get("backup_intervals", [])]
         s.hidden_intervals = [tuple(x) for x in d.get("hidden_intervals", [])]
+        s.main_intervals = [tuple(x) for x in d.get("main_intervals", [])]
+        s.present_intervals = [tuple(x) for x in d.get("present_intervals", [])]
+        s.present_intervals_user = bool(d.get("present_intervals_user", False))
+        s.print_blocks = [tuple(x) for x in d.get("print_blocks", [])]
+        s.marks = [list(m) for m in d.get("marks", [])]
         s.auto_trace(anchors_panel=d.get("anchors") or None, excluded=d.get("excluded") or None, strokes=d.get("strokes") or None)
         for r, x, rad, thr in d.get("circles") or []:            # cursor-circle re-traces, in order
             s.circle_retrace(r, x, radius_px=rad, through=thr, panel_x=True)

@@ -70,6 +70,31 @@ def test_gap_rows_are_straight_joins_not_holds():
     assert np.all(np.diff(gap) > 0) and np.allclose(np.diff(gap), np.diff(gap)[0])
 
 
+
+
+def test_paper_gap_values_are_nan_path_still_joins():
+    """A dotted/dashed gap: the path x is still the straight join (tracing can continue),
+    but output values on those paper rows are NaN (no invented value on blank paper)."""
+    from pylogdigitizer.curve_tracing import apply_off_ink_null, finish_trace, ink_centreline
+    from pylogdigitizer.workflows import trace_to_values
+    cost = np.ones((20, 40))
+    cost[0:6, 5] = 0.0
+    cost[14:20, 25] = 0.0
+    path = np.r_[np.full(10, 5), np.full(10, 25)] + 1
+    cost_p = np.pad(cost, ((0, 0), (1, 1)), constant_values=0.8)
+    x, on = ink_centreline(cost_p, path, pad=1, fx=2, fy=2)
+    assert not on[6:14].any() and np.all(np.diff(x[5:15]) > 0)   # path still joins
+    T = finish_trace(cost_p, path, row0=0, fy=2, fx=2, pad=1)
+    assert T.get("on_ink") is not None and not T["on_ink"][6:14].any()
+    assert T.get("null") is not None and T["null"][6:14].all()
+    assert np.all(np.diff(T["x"][5:15]) > 0)                      # internal x still a join
+    v, _ = trace_to_values(cost < 0.5, T, 40, (0, 100), "linear")
+    assert np.isnan(v[6:14]).all() and np.isfinite(v[:6]).all() and np.isfinite(v[14:]).all()
+    # apply_off_ink_null is idempotent
+    apply_off_ink_null(T)
+    assert T["null"][6:14].all()
+
+
 def test_qc_grid_keeps_null_stretches():
     """QC scores only depths with values: a null stretch is not filled by interpolating across it."""
     from pylogdigitizer.qc_compare import to_grid

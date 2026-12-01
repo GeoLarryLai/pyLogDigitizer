@@ -13,10 +13,12 @@ const STEPS = [{id: "open", title: "Open scan"}, {id: "tracks", title: "Tracks a
   {id: "trace", title: "Trace and fix"}, {id: "save", title: "Check and save"}];
 let CHK = null, CUR = null, CPOS = 0, STROKE = [], DRAG = null, PROG = null, NODE = null, HOVER = null, HW = [];
 let INFO = null, SID = null, ST = null, LAY = null, OV = null, HDR = null, viewer = null, mode = "pan", pts = [], STEP = "open";
-let LBL = [], LBLsel = new Set(), CURV = null, TR = null, GRID = null, HLITEM = null;
+let LBL = [], LBLsel = new Set(), CURV = null, TR = null, GRID = null, HLITEM = null, NGITEM = null, USER_VIEW = false;
+let SG = null, SGSEL = null, SGDRAG = null, MODELS = null;   // 0.5.0: straighten guides (Open scan), segmenter models
 let CVIEW = "curves", HLN = null, LOGS = null, LOGSEL = null, SHOWIMG = true, LASSTEP = "0.5";   // Curves view, header lines, Check and save plot, typed LAS step (kept across re-renders)
 const GREY = () => ["tracks", "curves", "trace"].includes(STEP);              // working tabs show the scan in greyscale
-const LAYERS = {scan: true, hl: false, grid: true, traces: true};
+const LAYERS = {scan: true, hl: false, grid: true, traces: true, nogrid: false, anchors: false};
+const ANCHOR_LABEL = "curve anchors";   // working name for the high-confidence pieces that guide the trace
 const fmt = (v, d = 1) => v == null || !isFinite(v) ? "–" : (+v).toFixed(d);
 const E = p => `/core/api/sessions/${SID}${p}`, A = p => `/app/api/${SID}${p}`;
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
@@ -36,10 +38,12 @@ async function refresh(over = true) {
 }
 async function loadCurves() { CURV = await api("GET", A("/curves")); renderCurvePanel(); }
 function openViewer() {
-  if (viewer) viewer.destroy(); $("empty").hidden = true; HLITEM = null;
+  if (viewer) viewer.destroy(); $("empty").hidden = true; HLITEM = null; NGITEM = null; USER_VIEW = false;
   viewer = OpenSeadragon({id: "viewer", tileSources: E("/image.dzi"), showNavigationControl: false, prefixUrl: "",
     gestureSettingsMouse: {clickToZoom: false, dblClickToZoom: true}, maxZoomPixelRatio: 4, minZoomImageRatio: 0.3, visibilityRatio: 0.2});
   viewer.addHandler("canvas-click", onClick); viewer.addHandler("canvas-press", onPress); viewer.addHandler("canvas-drag", onDrag); viewer.addHandler("canvas-release", onRelease);
+  viewer.addHandler("canvas-scroll", () => { USER_VIEW = true; });
+  viewer.addHandler("canvas-double-click", () => { USER_VIEW = true; });
   new OpenSeadragon.MouseTracker({element: viewer.canvas, moveHandler: e => { if (mode !== "circle" && mode !== "node") return; const ip = BASE().viewerElementToImageCoordinates(e.position); HOVER = {row: ip.y, x: ip.x}; drawSoon(); },
     scrollHandler: e => { if ((mode !== "circle" && mode !== "node") || !e.originalEvent.shiftKey) return; const el = $("circR"); if (!el) return; el.value = Math.max(10, Math.min(600, +el.value * (e.scroll > 0 ? 1.15 : 1 / 1.15))) | 0; e.preventDefault = true; drawSoon(); }});
   for (const ev of ["update-viewport", "animation", "animation-finish", "resize", "tile-drawn"]) viewer.addHandler(ev, drawSoon);
@@ -52,19 +56,35 @@ function loadHighlight() {                 // highlight layer: the selected curv
   if (HLITEM) { viewer.world.removeItem(HLITEM); HLITEM = null; }
   viewer.addTiledImage({tileSource: A(`/highlight/${CURV.active}.dzi`), opacity: LAYERS.hl ? 1 : 0, success: ev => { HLITEM = ev.item; applyLayers(); }});
 }
+function loadNoGrid() {                 // grid-removed layer: the scan after printed-grid removal
+  if (!viewer || !ST?.grid_removed_available) return;
+  if (NGITEM) { try { viewer.world.removeItem(NGITEM); } catch (e) {} NGITEM = null; }
+  viewer.addTiledImage({tileSource: A("/grid_removed.dzi"), opacity: LAYERS.nogrid ? 1 : 0,
+    success: ev => { NGITEM = ev.item; applyLayers(); }});
+}
 function applyLayers() {   // every layer state looks different: scan full, washed under the grid, dimmed under the highlight
-  for (const [k, id] of [["scan", "lyScan"], ["hl", "lyHl"], ["grid", "lyGrid"], ["traces", "lyTr"]]) if ($(id)) $(id).checked = LAYERS[k];
+  for (const [k, id] of [["scan", "lyScan"], ["hl", "lyHl"], ["grid", "lyGrid"], ["traces", "lyTr"], ["nogrid", "lyNg"], ["anchors", "lyAn"]]) if ($(id)) $(id).checked = LAYERS[k];
+  if ($("lyAnTxt")) $("lyAnTxt").textContent = ANCHOR_LABEL;
+  if ($("lyNgLab")) $("lyNgLab").hidden = !ST?.grid_removed_available;
   const base = viewer?.world.getItemAt(0), save = STEP === "save";
-  if (base) base.setOpacity(save ? (SHOWIMG ? 1 : 0) : !LAYERS.scan ? 0 : LAYERS.hl ? 0.3 : LAYERS.grid ? 0.8 : 1);
+  if (NGITEM) NGITEM.setOpacity(LAYERS.nogrid && !save ? 1 : 0);
+  if (base) base.setOpacity(save ? (SHOWIMG ? 1 : 0) : LAYERS.nogrid ? 0 : !LAYERS.scan ? 0 : LAYERS.hl ? 0.3 : LAYERS.grid ? 0.8 : 1);
   if (HLITEM) HLITEM.setOpacity(LAYERS.hl && !save ? 1 : 0);
   const m = $("main"); for (const k of Object.keys(LAYERS)) m.classList.toggle("ly-" + k, !!LAYERS[k]);
-  const parts = [LAYERS.scan && (LAYERS.hl ? "scan dimmed" : GREY() ? "scan in greyscale" : "scan in its own colours"),
-    LAYERS.hl && "selected curve ink (dark)", LAYERS.grid && "tracks and grid (teal)", LAYERS.traces && "traced curves (colour)"].filter(Boolean);
+  const parts = [LAYERS.nogrid && "grid removed",
+    !LAYERS.nogrid && LAYERS.scan && (LAYERS.hl ? "scan dimmed" : GREY() ? "scan in greyscale" : "scan in its own colours"),
+    LAYERS.hl && "selected curve ink (dark)", LAYERS.grid && "tracks and grid (teal)", LAYERS.traces && "traced curves (colour)", LAYERS.anchors && ANCHOR_LABEL + " (yellow bands)"].filter(Boolean);
   $("lyState").textContent = parts.length ? parts.join(" + ") : "nothing shown";
   draw();
 }
-for (const [k, id] of [["scan", "lyScan"], ["hl", "lyHl"], ["grid", "lyGrid"], ["traces", "lyTr"]]) $(id).onchange = () => { LAYERS[k] = $(id).checked; applyLayers(); };
+for (const [k, id] of [["scan", "lyScan"], ["hl", "lyHl"], ["grid", "lyGrid"], ["traces", "lyTr"], ["anchors", "lyAn"]]) if ($(id)) $(id).onchange = () => { LAYERS[k] = $(id).checked; applyLayers(); };
+if ($("lyNg")) $("lyNg").onchange = () => {
+  LAYERS.nogrid = $("lyNg").checked;
+  applyLayers();
+  if (LAYERS.nogrid && !NGITEM) loadNoGrid();
+};
 function fitRows(r0, r1, x0 = 0, x1 = ST.width) {
+  USER_VIEW = true;   // an explicit zoom is kept when the tab changes (do not jump back to the header)
   if (viewer && BASE()) viewer.viewport.fitBounds(BASE().imageToViewportRectangle(x0, r0, x1 - x0, Math.max(50, r1 - r0)), true);
 }
 function focusStep() {
@@ -80,7 +100,12 @@ function focusStep() {
 }
 let _drawReq = 0;
 function drawSoon() { if (!_drawReq) _drawReq = requestAnimationFrame(() => { _drawReq = 0; draw(); }); }
-function poly(c, P, pts, vis) { c.beginPath(); let f = true; for (const [r, x] of pts) { if (!vis(r)) { f = true; continue; } const p = P(x, r); f ? c.moveTo(p.x, p.y) : c.lineTo(p.x, p.y); f = false; } c.stroke(); }
+function poly(c, P, pts, vis) { c.beginPath(); let f = true; for (const [r, x] of pts) { if (!vis(r) || x == null || !Number.isFinite(+x)) { f = true; continue; } const p = P(x, r); f ? c.moveTo(p.x, p.y) : c.lineTo(p.x, p.y); f = false; } c.stroke(); }
+function drawLines(c, P, t, vis) {         // a traced curve as drawn: its ink path pieces (backup scale dashed), else the row values
+  if (!t.path || !t.path.length) { poly(c, P, t.trace, vis); return; }
+  for (const ln of t.path) { c.setLineDash(ln.backup ? [6, 4] : []); poly(c, P, ln.pts, vis); }
+  c.setLineDash([]);
+}
 function draw() {
   const cv = $("ov"), c = cv.getContext("2d"); cv.width = cv.clientWidth; cv.height = cv.clientHeight; c.clearRect(0, 0, cv.width, cv.height);
   if (!viewer || !viewer.world.getItemAt(0) || !ST) return;
@@ -88,12 +113,14 @@ function draw() {
   const top = BASE().viewerElementToImageCoordinates(new OpenSeadragon.Point(0, 0)).y;
   const bot = BASE().viewerElementToImageCoordinates(new OpenSeadragon.Point(0, cv.height)).y;
   const vis = r => r > top - 200 && r < bot + 200;
+  if (SGSTAGE) { drawStageOverlay(c, P, cv); return; }
   if (STEP === "open" && (ST.depth_sections || []).length > 1) {        // log sections: numbered bands to click
     ST.depth_sections.forEach((d, i) => { const a = P(0, d.row0), b = P(ST.width, d.row1), cur = ST.depth_section === d.index;
       c.fillStyle = cur ? "rgba(37,99,235,.22)" : `${TAB10[i % 10]}33`; c.fillRect(a.x, a.y, b.x - a.x, b.y - a.y);
       c.strokeStyle = cur ? "#2563eb" : TAB10[i % 10]; c.lineWidth = cur ? 3 : 2; c.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
       c.font = "bold 16px -apple-system,sans-serif"; c.fillStyle = c.strokeStyle; c.fillText(`Section ${i + 1}: ${fmt(d.top, 0)}–${fmt(d.base, 0)} ft`, a.x + 8, Math.max(a.y, 0) + 20); });
   }
+  if (STEP === "open" && SG?.nodes && !SG.applied) drawGuides(c, P);
   if (STEP === "save") { drawLogs(); return; }                           // Check and save: the scan as printed, logs on the right
   const hdrView = STEP === "curves" && CVIEW === "header";
   if (hdrView) { drawHeaderView(c, P, cv); return; }
@@ -117,11 +144,17 @@ function draw() {
     }
   }
   if (STEP === "curves" && HDR && LAYERS.grid) drawWords(c, P);
+  if (LAYERS.anchors && TR) {                                             // curve anchors: rows on the curve's own ink that guide the path
+    c.save(); c.lineCap = "round"; c.lineJoin = "round";                  // yellow highlighter bands with a dark rim, under the traces,
+    for (const [w, col] of [[18, "rgba(30,41,59,.55)"], [14, "rgba(253,224,71,.92)"]]) {   // readable on any scan and next to any curve colour
+      c.lineWidth = w; c.strokeStyle = col; for (const t of TR.traces) for (const a of (t.anchors || [])) poly(c, P, a, vis); }
+    c.restore();
+  }
   if (LAYERS.traces && TR) {                                              // traced curves layer: every curve in its colour
     const hl = LAYERS.hl;                                                   // with the dark ink highlight on, other traces step back
     for (const t of TR.traces) { const act = t.id === TR.active, lw = act ? (hl ? 1.8 : 3) : 2.2;
-      if (!hl) { c.save(); c.strokeStyle = "rgba(255,255,255,.9)"; c.lineWidth = lw + 3; poly(c, P, t.trace, vis); c.restore(); }   // halo on the grey scan
-      c.strokeStyle = t.color; c.globalAlpha = act ? 1 : (hl ? 0.18 : 0.95); c.lineWidth = lw; poly(c, P, t.trace, vis); }
+      if (!hl) { c.save(); c.strokeStyle = "rgba(255,255,255,.9)"; c.lineWidth = lw + 3; drawLines(c, P, t, vis); c.restore(); }   // halo on the grey scan
+      c.strokeStyle = t.color; c.globalAlpha = act ? 1 : (hl ? 0.18 : 0.95); c.lineWidth = lw; drawLines(c, P, t, vis); }
     c.globalAlpha = 1;
   }
   if (STEP === "trace" && OV) drawFix(c, P, vis, cv);
@@ -176,6 +209,25 @@ function drawLogs() {                     // Check and save: every chosen log in
     c.font = "10px -apple-system,sans-serif"; c.textAlign = "left"; c.fillText(String(q.left), a + 3, y); c.textAlign = "right"; c.fillText(String(q.right), b - 3, y); }));
   c.textAlign = "left";
 }
+function drawGuides(c, P) {               // straighten guides: rows follow depth lines, columns follow track lines
+  const N = SG.nodes.map((row, i) => row.map(([x, y], j) => SGDRAG && SGDRAG.i === i && SGDRAG.j === j ? P(SGDRAG.x, SGDRAG.y) : P(x, y)));
+  c.strokeStyle = "rgba(16,140,230,.9)"; c.lineWidth = 2;
+  const line = pts => { c.beginPath(); pts.forEach((p, k) => k ? c.lineTo(p.x, p.y) : c.moveTo(p.x, p.y)); c.stroke(); };
+  N.forEach(line); N[0].forEach((_, j) => line(N.map(r => r[j])));
+  N.forEach((row, i) => row.forEach((p, j) => { const sel = SGSEL && SGSEL.i === i && SGSEL.j === j;
+    c.fillStyle = sel ? "#2563eb" : "#e6501a"; c.beginPath(); c.arc(p.x, p.y, sel ? 8 : 6, 0, 7); c.fill(); c.strokeStyle = "#fff"; c.lineWidth = 2; c.stroke(); }));
+}
+function sgNear(ev) {                     // nearest guide node to the mouse (within 14 screen px)
+  if (!SG?.nodes) return null; const ip = imgPt(ev), z = BASE().viewportToImageZoom(viewer.viewport.getZoom(true)), tol = 14 / z;
+  let best = null; SG.nodes.forEach((row, i) => row.forEach(([x, y], j) => { const d = Math.hypot(x - ip.x, y - ip.y); if (d < tol && (!best || d < best.d)) best = {i, j, d}; }));
+  return best;
+}
+function oneValuePerRow(pts) {            // same rule as the server: one x per row, the last pass over a row wins
+  const out = new Map();
+  for (let k = 1; k < pts.length; k++) { const [r0, x0] = pts[k - 1], [r1, x1] = pts[k], a = Math.round(r0), b = Math.round(r1), d = b >= a ? 1 : -1;
+    for (let r = a; r !== b + d; r += d) out.set(r, a === b ? x0 : x0 + (r - a) / (b - a) * (x1 - x0)); }
+  return [...out.entries()].sort((p, q) => p[0] - q[0]);
+}
 function drawWords(c, P) {
   if (mode !== "word") return; c.lineWidth = 1.5;
   HW.forEach(w => { const a = P(w.x0, w.y0), b = P(w.x1, w.y1);
@@ -191,12 +243,17 @@ function drawFix(c, P, vis, cv) {         // the selected curve while fixing: of
   for (const cd of (OV.candidates || [])) { if (cd.picked) continue;
     c.strokeStyle = CAND_COL[cd.index % CAND_COL.length]; c.globalAlpha = 0.7; c.lineWidth = 2; c.setLineDash([7, 5]); poly(c, P, cd.trace, vis); c.setLineDash([]); c.globalAlpha = 1; }
   let prev = null; const col = active()?.color || "#d62728";
-  for (const [r, x, o] of OV.trace) { if (!vis(r)) { prev = null; continue; } const p = P(x, r);
+  const live = mode === "guide" && STROKE.length > 1 ? oneValuePerRow(STROKE) : null, lo = live?.[0][0], hi = live?.[live.length - 1][0];
+  const usePath = !!(OV.path && OV.path.length);       // draw the traced ink path; row values only mark uncertain / off-scale rows
+  for (const [r, x, o] of OV.trace) { if (!vis(r) || !Number.isFinite(x)) { prev = null; continue; } const p = P(x, r);
+    if (live && r >= lo && r <= hi) { prev = null; continue; }
     if (prev) { if (inDis(r)) { c.strokeStyle = "rgba(250,204,21,.55)"; c.lineWidth = 9; c.beginPath(); c.moveTo(prev.x, prev.y); c.lineTo(p.x, p.y); c.stroke(); }
-      c.lineWidth = 3; c.strokeStyle = o ? "rgba(255,140,0,.95)" : col; c.beginPath(); c.moveTo(prev.x, prev.y); c.lineTo(p.x, p.y); c.stroke(); }
+      if (!usePath || o) { c.lineWidth = 3; c.strokeStyle = o ? "rgba(255,140,0,.95)" : col; c.beginPath(); c.moveTo(prev.x, prev.y); c.lineTo(p.x, p.y); c.stroke(); } }
     prev = p; }
+  if (usePath) { c.lineWidth = 3; c.strokeStyle = col; drawLines(c, P, OV, r => vis(r) && !(live && r >= lo && r <= hi)); }
   c.strokeStyle = "rgba(37,99,235,.85)"; c.lineWidth = 5; c.lineCap = "round";
-  for (const st of (OV.strokes || []).concat(STROKE.length ? [STROKE] : [])) { c.beginPath(); st.forEach(([r, x], i) => { const p = P(x, r); i ? c.lineTo(p.x, p.y) : c.moveTo(p.x, p.y); }); c.stroke(); }
+  for (const st of (OV.strokes || [])) { c.beginPath(); st.forEach(([r, x], i) => { const p = P(x, r); i ? c.lineTo(p.x, p.y) : c.moveTo(p.x, p.y); }); c.stroke(); }
+  if (live) { c.strokeStyle = col; c.lineWidth = 3; c.beginPath(); live.forEach(([r, x], i) => { const p = P(x, r); i ? c.lineTo(p.x, p.y) : c.moveTo(p.x, p.y); }); c.stroke(); }
   c.lineCap = "butt";
   if (CUR) { const sp = CUR, cols = ["#2563eb", "#f97316", "#16a34a"];
     const a = P(0, sp.row0), b = P(0, sp.row1); c.fillStyle = "rgba(250,204,21,.12)"; c.fillRect(0, a.y, cv.width, b.y - a.y);
@@ -204,6 +261,33 @@ function drawFix(c, P, vis, cv) {         // the selected curve while fixing: of
       c.font = "bold 15px -apple-system,sans-serif"; c.fillStyle = cols[i % 3]; c.fillText(String(i + 1), p.x - 4, p.y - 22); }); }
   c.fillStyle = "rgba(255,140,0,.15)"; for (const [a, b] of OV.backup_intervals || []) { const p0 = P(0, a), p1 = P(0, b); c.fillRect(0, p0.y, cv.width, p1.y - p0.y); }
   c.fillStyle = "rgba(100,116,139,.16)"; for (const [a, b] of OV.hidden_intervals || []) { const p0 = P(0, a), p1 = P(0, b); c.fillRect(0, p0.y, cv.width, p1.y - p0.y); }
+  // present bands (green) and printed-text / header blocks (grey): gaps are not traced
+  c.font = "12px sans-serif";
+  for (const [a, b] of OV.print_blocks || []) {
+    const p0 = P(0, a), p1 = P(0, b);
+    c.fillStyle = "rgba(100,116,139,.22)"; c.fillRect(0, p0.y, cv.width, p1.y - p0.y);
+    c.fillStyle = "#475569"; c.fillText("printed text / header", 8, p0.y + 14);
+  }
+  const bands = (BAND && BAND.ivs) ? BAND.ivs : (OV.present_intervals || []);
+  bands.forEach((iv, i) => {
+    const p0 = P(0, iv[0]), p1 = P(0, iv[1]);
+    c.fillStyle = "rgba(22,163,74,.12)"; c.fillRect(0, p0.y, cv.width, p1.y - p0.y);
+    c.strokeStyle = "rgba(22,163,74,.85)"; c.lineWidth = 3;
+    c.beginPath(); c.moveTo(0, p0.y); c.lineTo(cv.width, p0.y); c.stroke();
+    c.beginPath(); c.moveTo(0, p1.y); c.lineTo(cv.width, p1.y); c.stroke();
+    // drag handles
+    const hx = cv.width - 18;
+    [["#16a34a", p0.y], ["#16a34a", p1.y]].forEach(([col, y]) => {
+      c.fillStyle = col; c.strokeStyle = "#fff"; c.lineWidth = 2;
+      c.beginPath(); c.rect(hx - 8, y - 5, 16, 10); c.fill(); c.stroke();
+    });
+    c.fillStyle = "#166534"; c.fillText("curve", 8, (p0.y + p1.y) / 2);
+  });
+  const MK = {wrapped_right: ["rgba(37,99,235,.14)", "wrapped past right edge"], wrapped_left: ["rgba(124,58,237,.14)", "wrapped past left edge"], no_curve: ["rgba(100,116,139,.25)", "no curve here"]};
+  c.font = "12px sans-serif";
+  for (const [a, b, k] of OV.marks || []) { const p0 = P(0, a), p1 = P(0, b), [col, lab] = MK[k] || MK.no_curve;
+    c.fillStyle = col; c.fillRect(0, p0.y, cv.width, p1.y - p0.y); c.fillStyle = "#334155"; c.fillText(lab, 8, p0.y + 14); }
+  if (MARK) { const p0 = P(0, Math.min(MARK.a, MARK.b)), p1 = P(0, Math.max(MARK.a, MARK.b)); c.fillStyle = "rgba(234,179,8,.22)"; c.fillRect(0, p0.y, cv.width, p1.y - p0.y); }
   OV.anchors.forEach((a, i) => { const p = DRAG && DRAG.i === i ? P(DRAG.x, DRAG.row) : P(a[1], a[0]); c.fillStyle = "#16a34a"; c.beginPath(); c.arc(p.x, p.y, 7, 0, 7); c.fill();
     c.strokeStyle = "#fff"; c.lineWidth = 2; c.stroke(); });
   c.strokeStyle = "#e377c2"; c.lineWidth = 2.5; for (const a of OV.excluded || []) { const p = P(a[1], a[0]);
@@ -216,10 +300,21 @@ async function onClick(ev) {
   if (!ev.quick || mode === "pan") return; ev.preventDefaultAction = true;
   const ip = BASE().viewerElementToImageCoordinates(ev.position), row = ip.y, x = ip.x;
   try {
+    if (mode === "band" && (OV?.present_intervals || []).length) {
+      const ivs = OV.present_intervals;
+      const hit = ivs.find(iv => row >= iv[0] && row <= iv[1]);
+      if (hit) { await presentCall("/present/split", {row}, "split present interval"); toast("split band"); return; }
+      const gap = ivs.some((iv, i) => i < ivs.length - 1 && row > iv[1] && row < ivs[i + 1][0]);
+      if (gap) { await presentCall("/present/merge", {row}, "merge present intervals"); toast("merged bands"); return; }
+      return;
+    }
     if (mode === "word") { const w = HW.find(w => row >= w.y0 - 3 && row <= w.y1 + 3 && x >= w.x0 - 3 && x <= w.x1 + 3); if (!w) return;
       const t = prompt(`OCR read "${w.ocr_text || w.text}" (confidence ${Math.round(w.conf)}). Correct text (empty = delete):`, w.text); if (t === null || t === w.text) return;
       HDR = Object.assign(HDR || {}, await api("POST", A("/header/words"), {track: w.track, edits: [{i: w.i, text: t}]}));
       HW = (await api("GET", A("/header/words"))).words; draw(); return; }
+    if (mode === "sgnode") { if (Date.now() - (SGDRAG?.t || 0) < 300) return; SGDRAG = null; const oe = ev.originalEvent || {};
+      if (oe.shiftKey) await sgEdit({op: "add_row", x, y: row}); else if (oe.altKey) await sgEdit({op: "add_col", x, y: row});
+      else { const n = sgNear(ev); SGSEL = n ? {i: n.i, j: n.j} : null; renderSG(); draw(); } return; }
     if (mode === "circle") { await fixCall("/fix/circle", {row, x, radius: +($("circR")?.value || 60), through: ev.originalEvent?.shiftKey || false}); return; }
     if (mode === "fix") { if (Date.now() - (DRAG?.t || 0) < 300) return; await fixCall("/fix/pin", {row, x}); return; }
     if (mode === "exclude") { await api("POST", E("/exclude"), {row, x}); }
@@ -241,17 +336,51 @@ async function onClick(ev) {
 const imgPt = ev => BASE().viewerElementToImageCoordinates(ev.position);
 function pinNear(ev) { const ip = imgPt(ev), z = BASE().viewportToImageZoom(viewer.viewport.getZoom(true)), tol = 12 / z;
   return (OV?.anchors || []).findIndex(a => Math.hypot(a[1] - ip.x, a[0] - ip.y) < tol); }
+const MARKMODE = {mright: "wrapped_right", mleft: "wrapped_left", mnone: "no_curve"};
+let MARK = null;                     // depth range being dragged in a mark mode {a, b} (sheet rows)
+let BAND = null;                     // {ivs, i, end} while dragging a present-band handle
+function bandHandleNear(ev) {
+  const ivs = OV?.present_intervals || []; if (!ivs.length || !viewer) return null;
+  const ip = imgPt(ev), z = BASE().viewportToImageZoom(viewer.viewport.getZoom(true)), tol = 10 / z;
+  let best = null, bestD = tol;
+  ivs.forEach((iv, i) => [0, 1].forEach(end => { const d = Math.abs(iv[end] - ip.y); if (d < bestD) { bestD = d; best = {i, end}; } }));
+  return best;
+}
 function onPress(ev) {
+  if (mode === "band") { const h = bandHandleNear(ev); const ip = imgPt(ev);
+    if (h) { BAND = {ivs: (OV.present_intervals || []).map(iv => iv.slice()), i: h.i, end: h.end}; viewer.setMouseNavEnabled(false); ev.preventDefaultAction = true; return; }
+    ev.preventDefaultAction = true; return; }
+  if (MARKMODE[mode]) { const ip = imgPt(ev); MARK = {a: ip.y, b: ip.y}; ev.preventDefaultAction = true; return; }
+  if (mode === "sgnode") { const n = sgNear(ev); if (n) { const ip = imgPt(ev); SGDRAG = {i: n.i, j: n.j, x: ip.x, y: ip.y, moved: false}; SGSEL = {i: n.i, j: n.j}; viewer.setMouseNavEnabled(false); ev.preventDefaultAction = true; } return; }
   if (mode === "guide") { const ip = imgPt(ev); STROKE = [[ip.y, ip.x]]; ev.preventDefaultAction = true; return; }
   if (mode === "node") { const ip = imgPt(ev); NODE = {row: ip.y, x: ip.x}; viewer.setMouseNavEnabled(false); ev.preventDefaultAction = true; return; }
   if (mode === "fix") { const i = pinNear(ev); if (i >= 0) { const ip = imgPt(ev); DRAG = {i, row: ip.y, x: ip.x, moved: false}; viewer.setMouseNavEnabled(false); } }
 }
 function onDrag(ev) {
+  if (mode === "pan") USER_VIEW = true;
+  if (mode === "band" && BAND && BAND.ivs) { BAND.ivs[BAND.i][BAND.end] = imgPt(ev).y; ev.preventDefaultAction = true; drawSoon(); return; }
+  if (MARKMODE[mode] && MARK) { MARK.b = imgPt(ev).y; ev.preventDefaultAction = true; drawSoon(); return; }
+  if (mode === "sgnode" && SGDRAG) { const ip = imgPt(ev); Object.assign(SGDRAG, {x: ip.x, y: ip.y, moved: true}); ev.preventDefaultAction = true; drawSoon(); return; }
   if (mode === "guide" && STROKE.length) { const ip = imgPt(ev); STROKE.push([ip.y, ip.x]); ev.preventDefaultAction = true; drawSoon(); return; }
   if (mode === "node" && NODE) { const ip = imgPt(ev); NODE = {row: ip.y, x: ip.x}; HOVER = NODE; ev.preventDefaultAction = true; drawSoon(); return; }
   if (DRAG) { const ip = imgPt(ev); DRAG.row = ip.y; DRAG.x = ip.x; DRAG.moved = true; ev.preventDefaultAction = true; drawSoon(); }
 }
+async function presentCall(path, body, label) {
+  await runJob(A(path), body || {}, label || "update bands"); await refresh(); if (STEP === "trace") { loadChecks(); renderAnchors(); } draw();
+}
 async function onRelease() {
+  if (mode === "band" && BAND && BAND.ivs) { const ivs = BAND.ivs; BAND = null; viewer.setMouseNavEnabled(true);
+    try { await presentCall("/present", {intervals: ivs}, "trace present intervals"); toast("bands updated"); } catch (e) { draw(); } return; }
+  if (MARKMODE[mode] && MARK) { const m = MARK; MARK = null;
+    if (Math.abs(m.b - m.a) > 2) {
+      try {
+        if (mode === "mnone" && (OV?.present_intervals || []).length) {
+          await presentCall("/present/gap", {rows: [m.a, m.b]}, "mark no-curve gap"); toast("no curve here: retraced the remaining bands");
+        } else { await fixCall("/fix/mark", {rows: [m.a, m.b], kind: MARKMODE[mode]}); toast("marked: " + MARKMODE[mode].replace("_", " ")); }
+      } catch (e) { draw(); }
+    } else draw(); return; }
+  if (mode === "sgnode" && SGDRAG) { const d = SGDRAG; viewer.setMouseNavEnabled(true);
+    if (d.moved) { try { await sgEdit({op: "move", i: d.i, j: d.j, x: d.x, y: d.y}); } catch (e) {} } SGDRAG = d.moved ? {t: Date.now()} : null; if (!d.moved) draw(); return; }
   if (mode === "node" && NODE) { const n = NODE; NODE = null; viewer.setMouseNavEnabled(true);
     try { await fixCall("/fix/node", {row: n.row, x: n.x, radius: +($("circR")?.value || 60)}); } catch (e) { draw(); } return; }
   if (mode === "guide" && STROKE.length) { const st = STROKE; STROKE = [];
@@ -306,18 +435,19 @@ function chart(o) {   // o: {w,h,title,xlabel,ylabel,invertY,series:[{pts:[[x,y]
   g += `<text x="${(W + m.l) / 2}" y="${H - 2}" text-anchor="middle">${esc(o.xlabel || "")}</text><text transform="translate(11 ${(H - m.b) / 2}) rotate(-90)" text-anchor="middle">${esc(o.ylabel || "")}</text></svg>`;
   return (o.title ? `<div class="ttl">${esc(o.title)}</div>` : "") + g;
 }
-function fig(html, small) { $("fig").innerHTML = html; $("fig").hidden = !html; $("fig").classList.toggle("small", !!small); }
+function fig(html, small) { $("fig").classList.remove("sg", "sgstage"); $("fig").innerHTML = html; $("fig").hidden = !html; $("fig").classList.toggle("small", !!small); }
 
 // ------------------------------------------------------------------ tabs
 const R = {};
 async function render(refit = true) { const st = STEPS.findIndex(s => s.id === STEP); setMode("pan"); dirty(false); fig("");
+  if (STEP !== "open" && (SGSTAGE || window._stageOpen)) await closeStageView();
   $("stepTitle").textContent = `${st + 1} · ${STEPS[st].title}`; $("mainBtn").disabled = false;
   document.body.dataset.step = $("main").dataset.step = STEP; $("tabBadge").textContent = `${st + 1} · ${STEPS[st].title}`;
   const save = STEP === "save" && !!SID;                   // Check and save: scan left, logs right
   $("main").classList.toggle("split", save); $("logPane").hidden = !save; $("layers").hidden = !viewer || save; $("lyState").hidden = !viewer || save;
   if (viewer) viewer.forceResize?.();
   $("scalePops").innerHTML = ""; $("curvePanel").hidden = !(SID && STEP === "curves" && CVIEW === "curves");
-  try { await R[STEP](); } catch (e) { console.warn(e); } bindTools(); applyLayers(); if (refit) focusStep(); draw(); }
+  try { await R[STEP](); } catch (e) { console.warn(e); } bindTools(); applyLayers(); if (refit && !USER_VIEW) focusStep(); draw(); }
 Shell.init({steps: STEPS, onStep: (i, s) => { STEP = s.id; render(); }});
 const main = (label, fn) => { $("mainBtn").textContent = label; $("mainBtn").onclick = async () => { $("mainBtn").disabled = true; try { await fn(); } catch (e) { console.warn(e); } finally { $("mainBtn").disabled = false; } }; };
 const VEC = () => ST?.input?.used === "vector";
@@ -338,8 +468,255 @@ async function afterLoad(sid) {
   const errs = Object.entries(ST.errors || {}).filter(([k]) => !["depth_section", "color"].includes(k)); if (errs.length) toast(errs.map(([k, v]) => `${k}: ${v}`).join("\n"), true);
 }
 
+// Straighten (optional, 0.5.0) ---------------------------------------
+let SGFIG = false, SGSTAGE = null, SGWIN = "log";
+const SG_STAGE_LABEL = {original: "original", grid: "grid found", straightened: "straightened",
+  evened: "depth spacing evened", grid_removed: "grid removed"};
+async function loadSG() { SG = SID && !VEC() ? await api("GET", A("/straighten")) : null; renderSG();
+  if (SGFIG && SG?.has && !SG?.applied) sgFig(true);
+  if (SG?.applied && SG?.has) prefetchStages();
+  draw(); }
+async function sgEdit(body) {
+  SG = await api("POST", A("/straighten/edit"), body); if (body.op.startsWith("del")) SGSEL = null;
+  renderSG(); draw(); if (SGFIG) sgFig(true);
+}
+function sgSrc(which) { return A(`/straighten/preview.png?which=${which}&window=${SGWIN}&v=${SG.ver}`); }
+function sgDzi(which) { return A(`/straighten/preview/${which}.dzi?v=${SG.ver}`); }
+function stageBox(which) {
+  const w = (SG && SG.windows) || {};
+  if (which === "original" || which === "grid") return w.raw;
+  if (which === "straightened") return w.warped;
+  return w.evened;
+}
+function markStageButtons() {
+  document.querySelectorAll("#sgStages button").forEach(b => b.classList.toggle("on", b.dataset.stage === SGSTAGE));
+  document.querySelectorAll("#sgWin button").forEach(b => b.classList.toggle("on", b.dataset.win === SGWIN));
+}
+function prefetchStages() {
+  if (!SG?.applied || !SID) return;
+  for (const w of ["grid", "straightened", "evened", "grid_removed"]) {
+    fetch(sgDzi(w)).catch(() => {});
+  }
+  for (const w of ["grid", "straightened", "evened"]) {
+    if (SG.found_lines && SG.found_lines[w]) continue;
+    api("GET", A(`/straighten/found_lines?which=${w}`)).then(j => {
+      SG.found_lines = SG.found_lines || {}; SG.found_lines[w] = j;
+    }).catch(() => {});
+  }
+}
+async function closeStageView() {
+  if (!SGSTAGE && !window._stageOpen) return;
+  SGSTAGE = window.SGSTAGE = null; window._stageOpen = false;
+  fig(""); markStageButtons();
+  if (SID && ST) await openViewer();
+}
+function zoomStage(immediate) {
+  if (!viewer || !BASE()) return;
+  if (SGWIN !== "log") { viewer.viewport.goHome(!!immediate); return; }
+  const w = stageBox(SGSTAGE);
+  if (!w) { viewer.viewport.goHome(!!immediate); return; }
+  const item = BASE();
+  const dim = item.getContentSize ? item.getContentSize() : (item.source && item.source.dimensions);
+  const sx = dim ? dim.x / w.W : 1, sy = dim ? dim.y / w.H : 1;
+  const rect = item.imageToViewportRectangle(w.c0 * sx, w.r0 * sy, Math.max(8, (w.c1 - w.c0) * sx), Math.max(8, (w.r1 - w.r0) * sy));
+  viewer.viewport.fitBounds(rect, !!immediate);
+}
+async function waitViewport() {
+  if (!viewer) return;
+  await new Promise(r => {
+    let done = false;
+    const fin = () => { if (done) return; done = true; viewer.removeHandler("animation-finish", fin); r(); };
+    viewer.addOnceHandler("animation-finish", fin);
+    setTimeout(fin, 2000);
+  });
+}
+function stageVisible() {
+  // How much of the stage image is in view: used so the grid overlay can go
+  // sparse on the whole sheet and full when zoomed in. General, no per-scan knobs.
+  if (!viewer || !BASE()) return {fracH: 1, fracW: 1, nearHome: true};
+  const item = BASE();
+  const dim = item.getContentSize ? item.getContentSize() : (item.source && item.source.dimensions);
+  if (!dim || !dim.x || !dim.y) return {fracH: 1, fracW: 1, nearHome: true};
+  const b = viewer.viewport.viewportToImageRectangle(viewer.viewport.getBounds(true));
+  const fracH = Math.min(1, (b.height || 0) / dim.y);
+  const fracW = Math.min(1, (b.width || 0) / dim.x);
+  return {fracH, fracW, nearHome: fracH >= 0.85 && fracW >= 0.85, bounds: b, dim};
+}
+function pickSparseSegs(segs, n) {
+  if (!segs || segs.length <= n) return segs || [];
+  const out = [];
+  const last = segs.length - 1;
+  for (let i = 0; i < n; i++) {
+    const k = Math.round(i * last / Math.max(1, n - 1));
+    const s = segs[k];
+    if (!out.length || out[out.length - 1] !== s) out.push(s);
+  }
+  return out;
+}
+async function sgStage(which) {
+  if (!SG?.has || !SG.applied) { fig(""); return; }
+  const prev = SGSTAGE;
+  const sameSrc = (which === "grid" || which === "original") && (prev === "grid" || prev === "original") && window._stageOpen;
+  const wasFull = SGWIN === "full" || (window._stageOpen && stageVisible().nearHome);
+  SGSTAGE = window.SGSTAGE = which; SGFIG = false; fig("");
+  // The original stage first opens on the whole (distorted) sheet; the log
+  // interval toggle then zooms in. Other stages, and grid_removed, use the
+  // log interval. Switching among already-open stages keeps the current window.
+  if (which === "grid_removed") SGWIN = "log";
+  else if (!window._stageOpen) SGWIN = (which === "original") ? "full" : "log";
+  markStageButtons();
+  if ((which === "grid" || which === "straightened" || which === "evened") && !(SG.found_lines && SG.found_lines[which])) {
+    try {
+      SG.found_lines = SG.found_lines || {};
+      SG.found_lines[which] = await api("GET", A(`/straighten/found_lines?which=${which}`));
+    } catch (e) { console.warn(e); }
+  }
+  if (!sameSrc) {
+    await new Promise((resolve, reject) => {
+      if (!viewer) { reject(new Error("no viewer")); return; }
+      const t = setTimeout(() => resolve(), 120000);
+      viewer.addOnceHandler("open", () => { clearTimeout(t); resolve(); });
+      viewer.open(sgDzi(which));
+    });
+    window._stageOpen = true;
+  }
+  if ($("layers")) $("layers").hidden = true;
+  if ($("lyState")) $("lyState").hidden = true;
+  // from the whole sheet, zoom smoothly into the grid-removed log interval
+  if (which === "grid_removed" && wasFull) {
+    zoomStage(true);           // start at home of the new image, then
+    draw();
+    zoomStage(false);          // animate into the log interval
+  } else {
+    zoomStage(true);
+    draw();
+  }
+}
+function sgFig(show) {
+  SGFIG = show; if (show) { /* before/after stays a small side card; stages use the main viewer */ }
+  if (!show || !SG?.has) { fig(""); return; }
+  const src = w => sgSrc(w);
+  fig(`<div class="ttl">Before and after straightening</div><div class="sgfig"><figure><img src="${src("before")}" alt="before"><figcaption>before · guides on the scan</figcaption></figure>
+    <figure><img src="${src("after")}" alt="after"><figcaption>after · guides straight</figcaption></figure></div>`); $("fig").classList.add("sg");
+}
+function drawStageOverlay(c, P, cv) {
+  const lines = SG && SG.found_lines && SG.found_lines[SGSTAGE];
+  // Whole-sheet / nearly-home: a few thin, faint representative lines so the
+  // scan stays visible. Zoomed in: the full grid, with a halo so the lean is clear.
+  const sparse = stageVisible().nearHome;
+  // Punchier found-grid colours, with a halo so they stay readable at
+  // whole-sheet scale and in a 720p video. Still only a sparse subset when
+  // zoomed out, so the scan is not covered.
+  const COL_DEPTH = "rgba(0,110,255,0.95)";
+  const COL_TRACK = "rgba(255,90,0,0.95)";
+  const COL_DEPTH_THIN = "rgba(0,110,255,0.82)";
+  const COL_TRACK_THIN = "rgba(255,90,0,0.84)";
+  const strokeSegs = (segs, color, thin) => {
+    c.lineCap = "round";
+    c.lineJoin = "round";
+    if (thin) {
+      c.lineWidth = 3.5; c.strokeStyle = "rgba(255,255,255,0.8)";
+      for (const s of segs) {
+        const a = P(s[0], s[1]), b = P(s[2], s[3]);
+        c.beginPath(); c.moveTo(a.x, a.y); c.lineTo(b.x, b.y); c.stroke();
+      }
+      c.lineWidth = 2.25; c.strokeStyle = color;
+      for (const s of segs) {
+        const a = P(s[0], s[1]), b = P(s[2], s[3]);
+        c.beginPath(); c.moveTo(a.x, a.y); c.lineTo(b.x, b.y); c.stroke();
+      }
+      return;
+    }
+    c.lineWidth = 6; c.strokeStyle = "rgba(255,255,255,0.9)";
+    for (const s of segs) {
+      const a = P(s[0], s[1]), b = P(s[2], s[3]);
+      c.beginPath(); c.moveTo(a.x, a.y); c.lineTo(b.x, b.y); c.stroke();
+    }
+    c.lineWidth = 3.5; c.strokeStyle = color;
+    for (const s of segs) {
+      const a = P(s[0], s[1]), b = P(s[2], s[3]);
+      c.beginPath(); c.moveTo(a.x, a.y); c.lineTo(b.x, b.y); c.stroke();
+    }
+  };
+  if (lines) {
+    const depth = sparse ? pickSparseSegs(lines.depth || [], 14) : (lines.depth || []);
+    const tracks = sparse ? pickSparseSegs(lines.tracks || [], 8) : (lines.tracks || []);
+    strokeSegs(depth, sparse ? COL_DEPTH_THIN : COL_DEPTH, sparse);
+    strokeSegs(tracks, sparse ? COL_TRACK_THIN : COL_TRACK, sparse);
+    // small colour legend
+    const lx = 12, ly = 12, lw = 168, lh = 48;
+    c.fillStyle = "rgba(15,23,42,0.82)";
+    c.fillRect(lx, ly, lw, lh);
+    c.lineCap = "round";
+    c.lineWidth = 4; c.strokeStyle = "rgba(0,110,255,0.95)";
+    c.beginPath(); c.moveTo(lx + 10, ly + 16); c.lineTo(lx + 28, ly + 16); c.stroke();
+    c.strokeStyle = "rgba(255,90,0,0.95)";
+    c.beginPath(); c.moveTo(lx + 10, ly + 34); c.lineTo(lx + 28, ly + 34); c.stroke();
+    c.fillStyle = "#fff"; c.font = "600 12px -apple-system,sans-serif";
+    c.fillText("depth lines", lx + 36, ly + 20);
+    c.fillText("track lines", lx + 36, ly + 38);
+  }
+  let label = SG_STAGE_LABEL[SGSTAGE] || SGSTAGE || "";
+  if (SGSTAGE === "evened" && SG.max_move_px != null) label += ` · max move ${SG.max_move_px} px`;
+  if (label) {
+    c.font = "600 13px -apple-system,sans-serif";
+    const tw = c.measureText(label).width;
+    c.fillStyle = "rgba(15,23,42,0.78)";
+    c.fillRect(12, cv.height - 34, tw + 16, 22);
+    c.fillStyle = "#fff";
+    c.fillText(label, 20, cv.height - 18);
+  }
+}
+function renderSG() {
+  const el = $("sgBox"); if (!el) return; if (!SG) { el.innerHTML = ""; return; }
+  const sm = SG.summary || {}, t = o => o && o.median != null ? `${fmt(o.median, 2)}° median, ${fmt(o.max, 2)}° max` : "–";
+  let h = `<h3>Straighten (optional)</h3>`;
+  if (SG.applied) {
+    const stages = SG.stages || ["original", "grid", "straightened", "evened", "grid_removed"];
+    h += `<div class="card"><span class="okc">Straightened</span> with ${SG.rows} × ${SG.cols} guides${SG.even_depth ? "; depth lines evened" : ""}.</div>
+    <div class="note">Stage views</div>
+    <div class="seg" id="sgStages">${stages.map(s => `<button type="button" data-stage="${s}">${SG_STAGE_LABEL[s] || s}</button>`).join("")}</div>
+    <div class="seg" id="sgWin"><button type="button" data-win="log">log interval</button><button type="button" data-win="full">whole sheet</button></div>
+    <div class="row"><button id="sgAgain">Edit guides again</button><button id="sgOff" class="danger">Remove straightening</button></div>`;
+  }
+  else if (!SG.has) h += `<div class="note">For crooked scans (leaning, sheared or bent paper). Straight scans can skip this.</div>
+    <div class="row"><button id="sgFind">Find crooked lines</button><button id="sgHand">Place guides by hand</button></div>`;
+  else h += `<div class="note">${SG.auto ? `Measured tilt: track lines ${t(sm.track_lines)}; depth lines ${t(sm.depth_lines)}.` : "Guides placed by hand."}${SG.flat ? " The guides are flat: nothing to straighten yet." : ""}</div>
+    <div class="tools">${tool("sgnode", "e", "Edit guides")}<button id="sgFigBtn">Before / after</button></div>
+    <div class="row"><button id="sgDelR" ${SGSEL ? "" : "disabled"}>Delete guide row</button><button id="sgDelC" ${SGSEL ? "" : "disabled"}>Delete guide column</button></div>
+    <label class="note"><input type="checkbox" id="sgEven" ${SG.even_depth === false ? "" : "checked"}> Also space depth lines evenly at the correct depth step</label>
+    <div class="row"><button id="sgApply" class="primary">Straighten and analyse again</button><button id="sgDrop">Discard guides</button></div>
+    <div class="note">Drag an orange point so the blue guides follow the scan's lines. <kbd>Shift</kbd>+click adds a guide row, <kbd>Alt</kbd>+click a guide column. Click a point to select it.</div>`;
+  h += `<div class="note">Segmenter: ${esc(SG.model === "base" ? "base v1 (bundled)" : SG.model)} (change it in Trace and fix › Models)</div>`;
+  el.innerHTML = h; bindTools(); document.querySelectorAll("button.tool").forEach(b => b.classList.toggle("active", b.dataset.mode === mode));
+  on("sgFind", async () => { await runJob(A("/straighten/detect"), {}, "find crooked lines"); await loadSG(); setMode("sgnode"); sgFig(true); });
+  on("sgHand", async () => { SG = await api("POST", A("/straighten/manual")); renderSG(); setMode("sgnode"); sgFig(true); });
+  on("sgFigBtn", () => sgFig(!SGFIG));
+  const stagesEl = $("sgStages");
+  if (stagesEl) stagesEl.querySelectorAll("button").forEach(b => {
+    b.addEventListener("click", () => sgStage(b.dataset.stage));
+    b.classList.toggle("on", b.dataset.stage === SGSTAGE);
+  });
+  const winEl = $("sgWin");
+  if (winEl) winEl.querySelectorAll("button").forEach(b => {
+    b.addEventListener("click", () => {
+      SGWIN = b.dataset.win;
+      markStageButtons();
+      if (SGSTAGE && window._stageOpen) zoomStage(false);
+      else if (SGFIG) sgFig(true);
+    });
+    b.classList.toggle("on", b.dataset.win === SGWIN);
+  });
+  on("sgDelR", () => sgEdit({op: "del_row", i: SGSEL.i})); on("sgDelC", () => sgEdit({op: "del_col", j: SGSEL.j}));
+  on("sgApply", async () => { const r = await runJob(A("/straighten/apply"), {even_depth: !!$("sgEven")?.checked}, "straighten and analyse again"); fig(""); await afterLoad(r.sid); render(false); });
+  on("sgDrop", async () => { SG = await api("POST", A("/straighten/off"), {}); SGSEL = null; fig(""); setMode("pan"); renderSG(); });
+  on("sgAgain", async () => { const r = await runJob(A("/straighten/off"), {keep: true}, "back to the scan as loaded"); await afterLoad(r.sid); render(false); });
+  on("sgOff", async () => { if (!confirm("Remove the straightening and analyse the scan as loaded?")) return;
+    const r = await runJob(A("/straighten/off"), {keep: false}, "remove straightening"); await afterLoad(r.sid); render(false); });
+}
+
 R.open = () => {
-  $("stepLead").textContent = "Pick a scanned log. Everything is then found automatically once: tracks, depth numbers, header scales and every curve.";
+  $("stepLead").textContent = "Choose a scan and, if you have one, a reference LAS. The app then finds tracks, depth lines and curves. On a crooked sheet you can straighten it here: find the grid, straighten the sheet, and even the depth-line spacing. After that, the stage views show each of those steps.";
   const f = INFO.features, multi = ST && (ST.depth_sections || []).length > 1, sk = ST?.skew || [];
   $("stepBody").innerHTML = `<h3>Scan</h3><div class="row"><select id="cat" style="width:100%">${INFO.catalog.map((c, i) => `<option value="${i}">${esc(c.well)} · ${esc(c.scan.split("/").pop())}${c.las ? " · with LAS" : ""}</option>`).join("")}</select></div>
     <div class="row"><label class="filebtn">or choose a file… <input type="file" id="filePick" accept=".tif,.tiff,.png,.jpg,.jpeg,.pdf"></label><span class="note" id="fileName"></span></div>
@@ -350,21 +727,26 @@ R.open = () => {
       <option value="mixed">mixed PDF: header from the PDF text, curves traced</option></select></div>
     <div class="row" id="pageRow" hidden><label>PDF page</label><input type="number" id="pdfPage" min="1" value="1" style="width:5em"></div></div>
     <div class="row"><label><input type="checkbox" id="autoLayout" checked> automatic layout</label></div>
+    <div class="row"><label><input type="checkbox" id="doStraight" checked> Straighten a crooked scan when opening (you can also do this after it loads)</label></div>
     ${ST && VEC() ? `<div class="card">Loaded: <b>${esc(ST.well)}</b> · PDF page ${(ST.vector?.page ?? 0) + 1} · ${ST.n_curves} curve(s) read from their paths</div>
       <div class="card vnote"><b>${VNOTE}.</b> The curves, depth numbers and scales were read from the PDF itself, so the
       <i>Tracks and depth</i>, <i>Curves</i> and <i>Trace and fix</i> steps are hidden. Continue to <b>Check and save</b>.</div>
       ${(ST.vector?.notes || []).length ? `<div class="note">${ST.vector.notes.map(esc).join("<br>")}</div>` : ""}` : ""}
     ${ST && !VEC() ? `<div class="card">Loaded: <b>${esc(ST.well)}</b> · ${ST.width}×${ST.height} px · ${ST.n_curves} curve(s) found (${ST.kind === "color" ? "by colour" : ST.kind === "style" ? "by line style" : "one curve"})</div>
+      ${(ST.multi_notes || []).length ? `<div class="note">${ST.multi_notes.map(esc).join("<br>")}</div>` : ""}
       ${ST.mixed ? `<div class="note">Header from the PDF text: ${(ST.mixed.applied || []).map(esc).join("<br>") || "no matching track"}</div>` : ""}
       ${multi ? `<h3>Depth section</h3><div class="note">This sheet holds more than one log section. Pick one (or click its band on the scan).</div>
         ${ST.depth_sections.map((d, i) => `<div class="row"><button id="dsec${d.index}" style="width:100%" ${ST.depth_section === d.index ? 'class="primary"' : ""}>Section ${i + 1}: ${fmt(d.top, 0)}–${fmt(d.base, 0)} ft · ${fmt(d.px_per_ft, 2)} px/ft</button></div>`).join("")}` : ""}
-      <h3>Straight?</h3><div class="note">Deskewed automatically (${sk.length ? `${fmt(Math.min(...sk), 2)}° to ${fmt(Math.max(...sk), 2)}°` : "no blocks"}). If the grid still leans, turn it a little:</div>
-      <div class="row"><label>rotate</label><input type="number" id="rot" step="0.1" min="-10" max="10" value="${ST.rotate || 0}" style="width:6em"> °<button id="rotApply">Apply</button></div>` : ""}
+      <div id="sgBox"></div>
+      <details class="more"><summary>Or rotate the whole sheet</summary>
+        <div class="note">A first automatic deskew is already applied (${sk.length ? `${fmt(Math.min(...sk), 2)}° to ${fmt(Math.max(...sk), 2)}°` : "no blocks"}). If the grid still leans a little, turn it here. For a sheared or bent sheet, use Straighten above.</div>
+        <div class="row"><label>rotate</label><input type="number" id="rot" step="0.1" min="-10" max="10" value="${ST.rotate || 0}" style="width:6em"> °<button id="rotApply">Apply</button></div>
+      </details>` : ""}
     <details class="more"><summary>Installed features</summary><div class="card">Tracer backend: <b>${esc(f.backend)}</b>
     <div class="${f.ocr.ok ? "" : "disabled-feature"}">OCR (depth labels, header): ${f.ocr.ok ? `<span class="okc">RapidOCR</span>` : "no"}</div>${hint(f.ocr)}
     <div class="${f.ml.ok ? "" : "disabled-feature"}">ML U-Net cost map: ${f.ml.ok ? '<span class="okc">yes</span>' : "no"}</div>${hint(f.ml)}
     <div class="${f.plot.ok ? "" : "disabled-feature"}">QC plot PNG export: ${f.plot.ok ? '<span class="okc">yes</span>' : "no"}</div>${hint(f.plot)}</div>
-    <div class="note">Project: ${esc(INFO.project)} · presets from <code>dataset_profiles/*_wells.yaml</code></div></details>`;
+    <div class="note">Project: ${esc(INFO.project)}. Curve scales may be filled in from the project examples.</div></details>`;
   let UP = null;                     // uploaded file path (uploaded once, when picked, so its type can be shown)
   const KIND = {scan: "image scan", vector: "vector PDF", mixed: "mixed PDF (scan with PDF text)"};
   const showKind = async (path) => {
@@ -384,7 +766,7 @@ R.open = () => {
       for (const v of ["vector", "mixed"]) $("method").querySelector(`option[value="${v}"]`).disabled = !pdf;
     }
   };
-  if (ST?.scan) { const i = INFO.catalog.findIndex(c => String(ST.scan).replace(/\\/g, "/").endsWith(c.scan)); if (i >= 0) $("cat").value = String(i); }
+  if (ST) { const i = INFO.catalog.findIndex(c => { const name = (c.scan || "").split("/").pop(), stem = name.replace(/\.[^.]+$/, ""), got = String(ST.scan_name || ST.scan || "").replace(/\\/g, "/"); return String(ST.scan || "").replace(/\\/g, "/").endsWith(c.scan) || (stem && got.includes(stem)) || (ST.well && c.well === ST.well); }); if (i >= 0) $("cat").value = String(i); }
   const catPath = () => INFO.catalog[+$("cat").value]?.scan;
   if (ST?.input && !$("filePick").files.length) { $("method").value = ST.input.method || "auto"; }
   if (ST?.input?.kind) { renderKind(ST.input, /\.pdf$/i.test(ST.scan_name || "")); if (VEC()) $("pdfPage").value = (ST.vector?.page ?? 0) + 1; }
@@ -393,6 +775,7 @@ R.open = () => {
     if (fp) { UP = await upload(fp); await showKind(UP); if (ST) $("mainBtn").textContent = "Open & analyse (replaces current)"; } };
   $("lasPick").onchange = () => { $("lasName").textContent = $("lasPick").files[0]?.name || ""; };
   if (multi) { ST.depth_sections.forEach(d => on("dsec" + d.index, () => chooseSection(d.index))); setTimeout(() => { mode = "dsec"; }, 0); }
+  SGFIG = false; SGSEL = null; if (ST && !VEC()) loadSG().catch(() => {});
   on("rotApply", async () => { const r = await runJob(A("/rotate"), {deg: +$("rot").value || 0}, "rotate and analyse again"); await afterLoad(r.sid); render(false); });
   main(ST ? "Continue" : "Open & analyse", async () => {
     const fp = $("filePick").files[0], lp = $("lasPick").files[0];
@@ -400,7 +783,7 @@ R.open = () => {
     let body;
     if (fp) body = {scan: UP || await upload(fp), curve: "GR", well: fp.name.replace(/\.[^.]+$/, ""), las: lp ? await upload(lp) : null, settings: {}, auto_layout: $("autoLayout").checked};
     else { const c = INFO.catalog[+$("cat").value]; body = {scan: c.scan, curve: c.curve, well: c.well, las: lp ? await upload(lp) : c.las, settings: c.settings, auto_layout: $("autoLayout").checked}; }
-    body.method = $("method").value; if (!$("pageRow").hidden) body.page = Math.max(0, (+$("pdfPage").value || 1) - 1);
+    body.method = $("method").value; body.straighten = $("doStraight") ? $("doStraight").checked : true; if (!$("pageRow").hidden) body.page = Math.max(0, (+$("pdfPage").value || 1) - 1);
     const r = await runJob("/app/api/open", body, "loading");
     await afterLoad(r.sid); applyInputMode(); render(false);
     if (VEC()) { Shell.go(4); return; }
@@ -408,28 +791,25 @@ R.open = () => {
   });
   $("cat").onchange = () => { $("cat").dataset.touched = "1"; showKind(catPath()); if (ST) $("mainBtn").textContent = "Open & analyse (replaces current)"; };
   $("method").onchange = () => { $("method").dataset.touched = "1"; if (ST) $("mainBtn").textContent = "Open & analyse (replaces current)"; };
-  help(`Choose a scan from the list or a file, then <b>Open & analyse</b>. Progress shows as n / N below. ${NAV}`);
+  help(`Choose a scan from the list or a file, and optionally a reference LAS, then <b>Open & analyse</b>. On a crooked scan, straighten it below (find the grid, straighten, even the depth-line spacing; the stage views show each step). ${NAV}`);
 };
 async function chooseSection(i) { await runJob(A("/depth_section"), {index: i}, "depth section"); LAY = await api("GET", A("/layout")); await loadLabels(); await refresh(); render(false); }
 
 // Tracks and depth ---------------------------------------------------
-async function loadLabels() { LAY = await api("GET", A("/layout")); LBL = (LAY.labels || []).map(([row, v]) => ({row, ocr: v, value: v})); LBLsel.clear(); }
-function labelDoubt(l) {
-  if (l.added || l.value !== l.ocr) return "";
-  if (l.ocr == null) return "could not be read";
-  const a = (ST.calibration?.depth_anchors || []).slice().sort((p, q) => p[0] - q[0]);
-  if (a.length < 2) return "";
-  let j = a.findIndex(p => p[0] >= l.row); if (j <= 0) j = j === 0 ? 1 : a.length - 1;
-  const [r0, d0] = a[j - 1], [r1, d1] = a[j], d = d0 + (d1 - d0) * (l.row - r0) / ((r1 - r0) || 1);
-  return Math.abs(d - l.ocr) > 1 ? `read ${l.ocr}, but the others suggest ${d.toFixed(0)}` : "";
+async function loadLabels() { LAY = await api("GET", A("/layout")); LBL = (LAY.labels || []).map(([row, v, c]) => ({row, ocr: v, auto: c ?? v, value: c ?? v})); LBLsel.clear(); }
+function labelDoubt(l) { return !l.added && l.value == null ? "could not be read" : ""; }
+function labelNote(l) {        // the depth comes from the label sequence; show a different OCR read as a small note
+  if (l.added) return "";
+  if (l.ocr == null) return l.auto != null ? "not read; from the sequence" : "";
+  return l.auto != null && Math.abs(l.ocr - l.auto) > 0.5 ? `OCR read ${l.ocr}` : "";
 }
 function renderLabels() {
   if (!$("lblTbl")) return;
   const nd = LBL.filter(l => labelDoubt(l)).length;
   if ($("lblDoubt")) $("lblDoubt").innerHTML = nd ? `<span class="warnc">${nd} number(s) need a look (orange)</span>` : "";
-  $("lblTbl").innerHTML = `<tr><th>#</th><th>row (px)</th><th>read</th><th>depth (ft)</th></tr>` + LBL.map((l, i) =>
-    `<tr data-i="${i}" class="${LBLsel.has(i) ? "sel" : ""} ${l.added ? "added" : (l.value !== l.ocr ? "edited" : "")}" ${labelDoubt(l) ? `style="background:#fff4e0" title="${esc(labelDoubt(l))}"` : ""}><td>${i + 1}</td><td>${l.row.toFixed(0)}</td><td>${l.ocr ?? "?"}</td>
-     <td><input data-i="${i}" value="${l.value ?? ""}" style="width:80px"></td></tr>`).join("");
+  $("lblTbl").innerHTML = `<tr><th>#</th><th>row (px)</th><th>depth (ft)</th><th></th></tr>` + LBL.map((l, i) =>
+    `<tr data-i="${i}" class="${LBLsel.has(i) ? "sel" : ""} ${l.added ? "added" : (l.value !== l.auto ? "edited" : "")}" ${labelDoubt(l) ? `style="background:#fff4e0" title="${esc(labelDoubt(l))}"` : ""}><td>${i + 1}</td><td>${l.row.toFixed(0)}</td>
+     <td><input data-i="${i}" value="${l.value ?? ""}" style="width:80px"></td><td class="note">${esc(labelNote(l))}</td></tr>`).join("");
   $("lblTbl").querySelectorAll("tr[data-i]").forEach(tr => { const i = +tr.dataset.i;
     tr.onclick = ev => { if (ev.target.tagName !== "INPUT") { LBLsel.has(i) ? LBLsel.delete(i) : LBLsel.add(i); renderLabels(); draw(); fitRows(LBL[i].row - 300, LBL[i].row + 300); } }; });
   $("lblTbl").querySelectorAll("input").forEach(inp => inp.onchange = () => { const i = +inp.dataset.i; LBL[i].value = inp.value === "" ? null : +inp.value; dirty(true); renderLabels(); draw(); });
@@ -437,7 +817,9 @@ function renderLabels() {
 function delLabels() { if (!LBLsel.size) return; LBL = LBL.filter((_, i) => !LBLsel.has(i)); LBLsel.clear(); dirty(true); renderLabels(); draw(); }
 R.tracks = async () => {
   const c = ST.calibration || {}, f = INFO.features.ocr, tr = (GRID?.tracks || []);
-  $("stepLead").textContent = "The track borders (blue), the grid and the depth numbers (red) found on the scan, in one view. Fix any depth number or border that is off.";
+  $("stepLead").textContent = ST.straightened
+    ? "The track borders (blue), the grid and the depth numbers (red) on the straightened sheet. Check any depth number or border that is off."
+    : "The track borders (blue), the grid and the depth numbers (red) found on the scan, in one view. Check any depth number or border that is off.";
   $("stepBody").innerHTML = `<div class="card">${c.px_per_ft ? `<b>${esc(c.depth_source)}</b> · ${c.depth_anchors.length} depth anchors · ${fmt(c.px_per_ft, 3)} px/ft` : '<span class="err">no depth calibration</span>'}
      · ${tr.length} track(s)${ST.errors?.depth ? `<div class="err">${esc(ST.errors.depth)}</div>` : ""}</div>${f.ok ? "" : hint(f)}
     <h3>Depth numbers</h3><div class="note" id="lblDoubt"></div><div class="list" style="max-height:210px"><table class="t" id="lblTbl"></table></div>
@@ -457,7 +839,7 @@ R.tracks = async () => {
     if (c0 && c0.id !== CURV.active) await selectCurve(c0.id, false);
     await runJob(A("/calib/edges"), {left_dx: +$("eL").value || 0, right_dx: +$("eR").value || 0}, "track borders"); GRID = await api("GET", A("/grid_lines")); LAY = await api("GET", A("/layout")); await refresh(); render(false); });
   main("Apply depths — continue", async () => {
-    const edited = LBL.some(l => l.added || l.value !== l.ocr) || LBL.length !== (LAY.labels || []).length;
+    const edited = LBL.some(l => l.added || l.value !== l.auto) || LBL.length !== (LAY.labels || []).length;
     if (edited) { await runJob(A("/depth"), {mode: "labels", labels: LBL.filter(l => l.value != null).map(l => [l.row, l.value])}, "depth from labels"); await refresh(); }
     else if (!c.px_per_ft) { toast("no depth calibration yet: edit/add labels (≥ 2) or type the first label + step", true); return; }
     next();
@@ -472,18 +854,31 @@ function identLabel(c) {
   if (c.kind === "color+style") return `${c.cls.split(" ")[0]} ink, ${c.cls.split(" ").slice(1).join(" ")} line`;
   return `${c.cls} ink`;
 }
-function scaleForm(c, k) {               // name / unit / scale / type / backup of one curve: beside the scan and in the scale pop-ups
+function scaleNote(c) {
+  const src = c.scale_source || "", n = c.scale_note || "";
+  if (!src && !n) return "";
+  const lab = src === "assumed" ? "assumed, not verified" : src === "las" ? "inferred from the reference LAS" : src === "header" ? "from the header" : src;
+  return `<div class="cp-note">${n ? esc(n) + (lab ? ` <span class="note">(${esc(lab)})</span>` : "") : esc(lab)}</div>`;
+}
+function scaleForm(c, k) {               // name / unit / scale / type / backup / columns of one curve
   const bk = c.backup || [null, null];
+  const fr = c.scale_frac || [null, null];
+  const assumed = c.scale_source === "assumed" && (c.left == null || c.right == null);
+  const L = assumed ? "" : (c.left ?? ""), R = assumed ? "" : (c.right ?? "");
   return `<div class="cp-grid"><label>name</label><input id="${k}Name" value="${esc(c.name)}"><label>unit</label><input id="${k}Unit" value="${esc(c.unit || "")}">
-      <label>scale</label><span class="pair"><input id="${k}L" type="number" step="any" value="${c.left}"><input id="${k}R" type="number" step="any" value="${c.right}"></span>
+      <label>scale</label><span class="pair"><input id="${k}L" type="number" step="any" value="${L}" placeholder="${assumed ? "unverified" : ""}"><input id="${k}R" type="number" step="any" value="${R}" placeholder="${assumed ? "∞" : ""}"></span>
       <label>type</label><select id="${k}T"><option ${c.type === "linear" ? "selected" : ""}>linear</option><option ${c.type === "log" ? "selected" : ""}>log</option></select>
-      <label>backup</label><span class="pair"><input id="${k}BL" type="number" step="any" value="${bk[0] ?? ""}" placeholder="–"><input id="${k}BR" type="number" step="any" value="${bk[1] ?? ""}" placeholder="–"></span></div>`;
+      <label>backup</label><span class="pair"><input id="${k}BL" type="number" step="any" value="${bk[0] ?? ""}" placeholder="–"><input id="${k}BR" type="number" step="any" value="${bk[1] ?? ""}" placeholder="–"></span>
+      <label title="Fraction of the track width (0 = left edge, 1 = right). Blank = the whole track. Applied on the next trace.">columns</label><span class="pair"><input id="${k}FL" type="number" step="any" min="0" max="1" value="${fr[0] ?? ""}" placeholder="0"><input id="${k}FR" type="number" step="any" min="0" max="1" value="${fr[1] ?? ""}" placeholder="1"></span></div>
+      ${scaleNote(c)}`;
 }
 function bindScaleForm(c, k) {
   $(k + "Apply").onclick = async () => {
     const bl = $(k + "BL").value, br = $(k + "BR").value;
+    const fl = $(k + "FL").value, fr = $(k + "FR").value;
     await api("POST", A(`/curves/${c.id}`), {name: $(k + "Name").value, unit: $(k + "Unit").value, left: +$(k + "L").value, right: +$(k + "R").value, type: $(k + "T").value,
-      backup: bl !== "" && br !== "" ? [+bl, +br] : null});
+      backup: bl !== "" && br !== "" ? [+bl, +br] : null,
+      scale_frac: fl !== "" && fr !== "" ? [+fl, +fr] : null});
     toast(`${$(k + "Name").value}: scale applied`); await loadCurves(); await refresh(); if (STEP === "curves") renderCurvesView(false);
   };
 }
@@ -564,6 +959,7 @@ function renderCurvesView(refit = true) {
   document.querySelectorAll(".seg button").forEach(b => b.classList.toggle("on", b.dataset.v === CVIEW));
   if (CVIEW === "curves") {
     $("cvBody").innerHTML = `<div class="note">Each curve gets its own working image and is traced the same way. Orange dot = name or scale guessed: please check.</div>
+      ${(ST.multi_notes || []).length ? `<div class="note">${ST.multi_notes.map(esc).join("<br>")}</div>` : ""}
       <div class="list clist" id="curveList"></div>
       <h3>Header OCR</h3><div class="card" id="hdrSum">${hdrSummary()}</div><div class="row"><button id="toHdr">Check the header and scales</button></div>
       ${KEYS("Pick a curve (list or the dropdown beside the scan): its ink is shown dark on the grey scan", "Edit name, scale, unit or backup scale beside the scan, then Apply (values re-map, no re-trace)", "Layers (top left): scan, selected curve ink, tracks and grid, traced curves", NAV)}
@@ -580,18 +976,18 @@ function renderCurvesView(refit = true) {
     renderHdrTbl(); if (HLN) renderPops();
     on("hRerun", async () => { await runJob(A("/header/rerun"), {}, "header OCR"); await loadHeader(); toast("header read again"); renderCurvesView(false); });
   }
-  bindTools(); if (CVIEW === "header") setMode("word"); else setMode("pan"); if (refit) focusStep(); draw();
+  bindTools(); if (CVIEW === "header") setMode("word"); else setMode("pan"); if (refit && !USER_VIEW) focusStep(); draw();
 }
 R.curves = async () => {
-  $("stepLead").textContent = CURV?.kind === "style" ? "Every curve was told apart by its line style (solid, dashed, dotted; thin or thick). The scan is shown in grey and the traces in colour; pick a curve to see its ink."
-    : CURV?.kind === "color" ? "Every curve was told apart by its ink colour (and line style where one colour holds two curves). The scan is shown in grey and the traces in colour; pick a curve to see its ink."
-    : "One curve on this scan. Its name and scales sit beside the scan.";
+  $("stepLead").textContent = CURV?.kind === "style" ? "The app lists the curves and fills in the names and scales it can read. You check each one. These curves were told apart by line style (solid, dashed, dotted; thin or thick)."
+    : CURV?.kind === "color" ? "The app lists the curves and fills in the names and scales it can read. You check each one. These curves were told apart by ink colour (and line style where one colour holds two curves)."
+    : "The app fills in this curve's name and scales. You check them beside the scan. A scale with no finite ends is left as a note.";
   $("stepBody").innerHTML = `<div class="seg"><button data-v="curves" id="segCurves">Curves</button><button data-v="header" id="segHeader">Header and scales</button></div><div id="cvBody"></div>`;
   await loadCurves(); await loadHeader();
   document.querySelectorAll(".seg button").forEach(b => b.onclick = () => { CVIEW = b.dataset.v; renderCurvesView(); });
   renderCurvesView(false);
   main("Curves look right — continue", async () => { CVIEW = "curves"; next(); });
-  help(`Grey scan, coloured traces. Pick a curve to show its ink; <b>Header and scales</b> shows what OCR read. ${NAV}`);
+  help(`Pick a curve to check its name and scale (beside the scan). A scale without printed numbers is typed here. <b>Header and scales</b> shows what was read from the header. ${NAV}`);
 };
 
 // Trace and fix ------------------------------------------------------
@@ -629,7 +1025,7 @@ function showSpot(go = true) {
   CUR = sp.length ? sp[Math.min(CPOS, sp.length - 1)] : null;
   if (!CUR) { el.innerHTML = `<div class="okc"><b>No tricky spots left.</b></div><div class="note">${(CHK?.decisions || []).length} answered.</div>`; draw(); return; }
   const cols = ["#2563eb", "#f97316", "#16a34a"];
-  el.innerHTML = `<div class="note">Spot ${Math.min(CPOS, sp.length - 1) + 1} of ${sp.length} · ${CUR.kind === "wrap" ? "track edge" : CUR.kind === "hidden" ? "hidden under another curve (null)" : "two lines"} near row ${CUR.row.toFixed(0)}</div>
+  el.innerHTML = `<div class="note">Spot ${Math.min(CPOS, sp.length - 1) + 1} of ${sp.length} · ${CUR.kind === "wrap" ? "track edge" : CUR.kind === "wrapped" ? "wraps around (backup scale)" : CUR.kind === "hidden" ? "hidden under another curve (null)" : "two lines"} near row ${CUR.row.toFixed(0)}</div>
     <div class="q"><b>${esc(CUR.question)}</b></div>
     ${CUR.choices.map((ch, i) => `<div class="row"><button data-ch="${ch.id}" style="width:100%;border-left:6px solid ${cols[i % 3]}">${i + 1} · ${esc(ch.label)}</button></div>`).join("")}
     <div class="row"><button data-ch="skip">Leave it <span class="kbd">K</span></button><button id="cPrev">◀</button><button id="cNext">▶</button></div>`;
@@ -639,10 +1035,21 @@ function showSpot(go = true) {
 }
 R.trace = () => {
   const ml = INFO.features.ml, c = active();
-  $("stepLead").textContent = "Click on the real curve wherever its line is wrong: the line is redrawn through your click. Tricky spots are listed below.";
-  $("stepBody").innerHTML = `<div class="row"><label>curve</label><select id="trCurve" style="flex:1">${CURV.curves.map(x => `<option value="${x.id}" ${x.id === CURV.active ? "selected" : ""}>${esc(x.name)} · ${esc(x.track)}</option>`).join("")}</select></div>
+  $("stepLead").textContent = (ST.grid_removed_available ? "Turn on “grid removed” (Layers) to see the scan after the printed grid is cleared. " : "")
+    + "Click the real curve wherever the line is wrong: it is redrawn through your click. You can also pin or draw along it. Tricky spots are listed below.";
+  $("stepBody").innerHTML = `${(ST.multi_notes || []).length ? `<div class="note">${ST.multi_notes.map(esc).join("<br>")}</div>` : ""}
+    <div class="row"><label>curve</label><select id="trCurve" style="flex:1">${CURV.curves.map(x => `<option value="${x.id}" ${x.id === CURV.active ? "selected" : ""}>${esc(x.name)} · ${esc(x.track)}</option>`).join("")}</select></div>
     <div class="card" id="trInfo"></div>
-    <div class="tools">${tool("fix", "f", "Fix: click the curve")}${tool("guide", "g", "Guide: drag along it")}${tool("circle", "c", "Circle: re-trace inside")}${tool("node", "d", "Node: drag / force-click")}</div>
+    <div class="row"><label>line style</label><select id="tStyle"><option value="">not tagged</option><option value="solid">solid</option><option value="dashed">dashed</option><option value="dotted">dotted</option></select></div>
+    <div class="row"><label>overlaps</label><span id="tOver" class="note"></span></div>
+    <div class="tools">${tool("fix", "f", "Fix: click the curve")}${tool("guide", "g", "Draw: drag along it")}${tool("circle", "c", "Circle: re-trace inside")}${tool("node", "d", "Node: drag / force-click")}</div>
+    <h3>Mark a depth range</h3><div class="note">Pick one, then drag up or down over the depths on the scan.</div>
+    <div class="tools">${tool("mright", "r", "Wrapped past right edge")}${tool("mleft", "l", "Wrapped past left edge")}${tool("mnone", "b", "No curve here")}</div>
+    <h3>Where the curve is present</h3>
+    <div class="note">Green bands are stretches with a curve. Printed headers or legends and blank stretches stay empty. Drag a band end, click a band to split, click a gap to merge, or drag “No curve here” over a stretch; then the app retraces each band on its own.</div>
+    <div class="tools">${tool("band", "a", "Adjust bands")}</div>
+    <div class="row"><button id="tRedetect">Re-detect bands</button></div>
+    <div class="row"><button id="tClrM">Clear marks</button></div>
     <div class="row"><label class="muted">Circle radius (px) <input id="circR" type="number" value="60" min="10" max="600" step="10" style="width:5em"></label><button id="tNextU">Next place to look <span class="kbd">N</span></button><span class="note" id="uPos"></span></div>
     <h3>Tricky spots</h3><div class="card" id="chkCard">looking for crossings and edges…</div>
     <h3>How much did that click change?</h3><div class="card" id="prog7"><span class="note">Each click is a pin. When clicks stop changing much, you are done.</span></div>
@@ -656,8 +1063,10 @@ R.trace = () => {
     <h3>Advanced tools</h3><div class="tools">${tool("exclude", "x", "Not this curve")}${tool("wrap", "w", "Backup interval")}${tool("seed", "s", "Seed trace")}</div>
     <div class="row"><button id="tRetrace">Re-trace all</button><button id="tClrA">Clear pins</button><button id="tClrX">Clear exclusions</button><button id="tClrW">Clear intervals</button><button id="tReset" class="danger">Reset trace</button></div>
     </details>
-    ${KEYS("<b>F</b> fix · <b>G</b> guide · drag a green pin to move it", "<b>N</b> next place to look · <b>1</b>/<b>2</b> answer a tricky spot · <b>K</b> leave it", "<b>Z</b> undo · <b>Esc</b> pan · orange = off the track edge")}`;
-  $("trCurve").onchange = () => selectCurve($("trCurve").value, false);
+    <details class="more" id="mdlBox"><summary>Models and training data</summary><div id="mdl"><span class="note">…</span></div></details>
+    ${KEYS("<b>F</b> fix · <b>G</b> draw (replaces the curve over the rows you drag) · drag a green pin to move it", "<b>N</b> next place to look · <b>1</b>/<b>2</b> answer a tricky spot · <b>K</b> leave it", "<b>Z</b> undo · <b>Esc</b> pan · orange = off the track edge")}`;
+  $("trCurve").onchange = async () => { await selectCurve($("trCurve").value, false); renderTags(); };
+  renderTags(); loadModels().catch(() => {});
   CPOS = 0; renderAnchors(); renderProgress(); loadChecks();
   setTimeout(() => setMode("fix"), 0);
   on("tNextU", nextUncertain);
@@ -666,18 +1075,61 @@ R.trace = () => {
   api("GET", A("/trace/options")).then(o => { if ($("tMask")) $("tMask").checked = !!o.mask_other; if ($("tNC")) $("tNC").value = String(o.n_curves || 1); renderCands(); }).catch(() => {});
   $("tNC").onchange = () => retrace({n_curves: +$("tNC").value}); $("tMask").onchange = () => retrace({mask_other: $("tMask").checked});
   on("tRetrace", async () => { await runJob(A("/retrace_all"), {}, "re-trace"); await refresh(); loadChecks(); });
+  on("tRedetect", async () => { try { await presentCall("/present/redetect", {}, "re-detect present intervals"); toast("bands re-detected"); } catch (e) {} });
   on("tClrA", async () => { await api("POST", E("/anchors/clear")); await refresh(); loadChecks(); });
   on("tClrX", async () => { await api("POST", E("/exclude/clear")); await refresh(); loadChecks(); });
   on("tClrW", async () => { await api("POST", E("/backup_interval/clear")); await refresh(); renderAnchors(); });
+  on("tClrM", async () => { await fixCall("/fix/mark/clear", {}); });
   on("tReset", async () => { if (!confirm("Reset to a fresh trace (pins, guides, exclusions and intervals removed)?")) return; await runJob(A("/trace/reset"), {}, "reset trace"); await refresh(); loadChecks(); });
-  main("Traces look good — continue", async () => next());
-  help(`<b>F</b> fix · <b>G</b> guide · <b>N</b> next place · <b>Z</b> undo · ${NAV}`);
+  main("Traces look good — continue", async () => { try { await saveFixes(false); } catch (e) {} next(); });
+  help(`${ST.grid_removed_available ? "Layers: turn on <b>grid removed</b> to check the clearing. " : ""}<b>F</b> fix · <b>G</b> guide · <b>N</b> next place · <b>Z</b> undo · ${NAV}`);
 };
+
+// line style / overlap tags of the selected curve (saved with the training data, 0.5.0)
+function renderTags() {
+  const c = active(); if (!c || !$("tStyle")) return; const tg = c.tags || {line_style: "", overlaps: []};
+  $("tStyle").value = tg.line_style || "";
+  $("tOver").innerHTML = CURV.curves.filter(x => x.id !== c.id).map(x => `<label style="min-width:0"><input type="checkbox" data-ov="${x.id}" ${tg.overlaps?.includes(x.id) ? "checked" : ""}> ${esc(x.name)}</label>`).join(" ") || "no other curve";
+  const save = async () => { const ov = [...document.querySelectorAll("[data-ov]")].filter(b => b.checked).map(b => b.dataset.ov);
+    const r = await api("POST", A(`/curves/${c.id}/tags`), {line_style: $("tStyle").value, overlaps: ov}); c.tags = r.tags; };
+  $("tStyle").onchange = save; document.querySelectorAll("[data-ov]").forEach(b => b.onchange = save);
+}
+// segmenter models: pick one, save fixes as training data, train a new model (0.5.0)
+async function loadModels() { MODELS = await api("GET", "/app/api/models"); renderModels(); }
+async function saveFixes(force) {
+  if (!MODELS) MODELS = await api("GET", "/app/api/models");
+  if (!MODELS.save_fixes && !force) return;
+  const r = await api("POST", A("/training/save"), {force}); if (r.saved) toast(`saved ${r.saved} fixed curve(s) as training data`);
+  else if (force) toast("no fixed curves to save yet");
+  if (r.data) { MODELS.data = r.data; renderModels(); }
+}
+function renderModels() {
+  const el = $("mdl"); if (!el || !MODELS) return; const d = MODELS.data || {}, tr = MODELS.train || {};
+  el.innerHTML = `<div class="row"><label>segmenter</label><select id="mSel" style="flex:1">${MODELS.models.map(m => `<option value="${esc(m.name)}" ${m.name === MODELS.active ? "selected" : ""}>${esc(m.label)}</option>`).join("")}</select></div>
+    <div class="note">Used to find crooked lines and to label the pixels of your fixes.</div>
+    <div class="row"><label style="min-width:0"><input type="checkbox" id="mSave" ${MODELS.save_fixes ? "checked" : ""}> save my fixes as training data</label></div>
+    <div class="note">Training data: <b>${d.samples || 0}</b> curve sample(s), <b>${d.straighten_pairs || 0}</b> straightening pair(s) in <code>${esc(MODELS.data_dir)}</code></div>
+    <div class="row"><button id="mSaveNow">Save this scan's fixes now</button></div>
+    <h3>Train a new model</h3>
+    <div class="row"><label>name</label><input id="mName" placeholder="my_model" style="flex:1"></div>
+    <div class="radio"><label><input type="radio" name="mHow" value="fine" checked> fine-tune the selected model</label><label><input type="radio" name="mHow" value="scratch"> from scratch (needs much more data)</label></div>
+    <div class="row"><label>steps</label><input id="mSteps" type="number" value="300" min="20" max="20000" step="10" style="width:6em"><button id="mTrain" ${tr.ok && d.samples ? "" : "disabled"}>Train</button></div>
+    ${tr.ok ? (d.samples ? "" : `<div class="hint">Fix a curve first: training needs at least one saved sample.</div>`) : `<div class="hint">${esc(tr.hint)}</div>`}
+    <div class="note">Runs in the background. The base model is never changed; new models are saved in <code>models/segmenter/</code>.</div>`;
+  $("mSel").onchange = async () => { MODELS = await api("POST", "/app/api/models/select", {name: $("mSel").value}); renderModels(); };
+  $("mSave").onchange = async () => { MODELS = await api("POST", "/app/api/models/save_fixes", {on: $("mSave").checked}); renderModels(); };
+  on("mSaveNow", () => saveFixes(true));
+  document.querySelectorAll("input[name=mHow]").forEach(r => r.onchange = () => { $("mSteps").value = r.value === "scratch" ? 3000 : 300; });
+  on("mTrain", async () => { const name = $("mName").value.trim(); if (!name) { toast("give the new model a name", true); return; }
+    const scratch = document.querySelector("input[name=mHow]:checked").value === "scratch";
+    const r = await runJob("/app/api/models/train", {name, from_scratch: scratch, steps: +$("mSteps").value || null}, "training " + name);
+    toast(`model ${r.name} saved (${r.samples} sample(s), ${r.train_s} s)`); await loadModels(); });
+}
 
 // Check and save -----------------------------------------------------
 R.save = async () => {
   const f = INFO.features, x = ST.export;
-  $("stepLead").textContent = "The scan (left) next to every digitized log (right), row for row. Choose what to plot, then write the figures, the optional CSV and the LAS file.";
+  $("stepLead").textContent = "The scan (left) next to every digitized log (right), row for row. Compare with the reference LAS if you loaded one, then save the LAS file.";
   LOGS = await api("GET", A("/logs"));
   const ids = LOGS.curves.map(q => q.id); LOGSEL = LOGSEL ? new Set(ids.filter(i => LOGSEL.has(i))) : new Set(ids); if (!LOGSEL.size) LOGSEL = new Set(ids);
   $("stepBody").innerHTML = (VEC() ? `<div class="card vnote"><b>${VNOTE}:</b> every curve was read from its path in the PDF (page ${(ST.vector?.page ?? 0) + 1}).</div>` : "") + `<h3>Plot</h3>
@@ -713,7 +1165,7 @@ R.save = async () => {
   $("refPick").onchange = async () => { const fp = $("refPick").files[0]; if (!fp) return; await api("POST", A("/reference"), {las: await upload(fp)}); await refresh(false); render(false); };
   main("Save LAS", async () => { if ($("xDir").value !== x.folder) await api("POST", A("/export/folder"), {path: $("xDir").value});
     await after(await api("POST", A("/export/las"), {step: stepOk()})); Shell.complete(4, false); });
-  help(`Left: the scan as printed. Right: the digitized logs at the same depth (pan and zoom either side). ${NAV}`);
+  help(`Left: the scan as printed. Right: the digitized logs at the same depth. Check the match with the reference LAS, then press <b>Save LAS</b>. ${NAV}`);
   const q = await api("GET", A("/compare"));
   if (!q.available) { $("cmp").innerHTML = `<div class="card">No reference LAS loaded: you can still save.</div>`; return; }
   $("cmp").innerHTML = `<div class="note">${esc(q.las)}</div><table class="t fit cmp"><tr><th></th><th>curve</th><th>LAS</th><th>r</th><th>RMSE</th><th>n</th></tr>` + q.rows.map(r =>

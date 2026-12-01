@@ -141,3 +141,21 @@ def test_route_hidden_along_trace_flags_only_long_empty_stretches():
     assert len(iv) == 1 and iv[0][0] <= 175 and iv[0][1] >= 235 and iv[0][0] >= 140 and iv[0][1] <= 275
     with pytest.raises(ValueError):
         ls.route_hidden_along_trace(ink, sug, "dotted thin", rows, xs)
+
+def test_style_preference_for_trace_skips_single_and_scores_named():
+    """One style in a track needs no separation (None). Two styles: the named style scores high."""
+    from pylogdigitizer.line_styles import style_preference_for_trace
+    one, _ = _suggest(["solid"], [5])
+    assert style_preference_for_trace(one[:, 6:W - 6] if one.shape[1] > 12 else one) is None
+    trk, S = _suggest(["solid", "dashed"], [6, 5])
+    panel = trk[:, 6:W - 6] if trk.shape[1] > 12 else trk
+    p = style_preference_for_trace(panel, prefer_style="dashed")
+    assert p is not None and p.shape == panel.shape
+    # dashed pieces should out-score solid pieces on average
+    idx, styles = ls.track_styles(panel, min_coverage=0.1)
+    names = [s["name"] for s in styles]
+    assert any("dashed" in n for n in names) and any("solid" in n for n in names)
+    di = names.index(next(n for n in names if n.startswith("dashed"))) + 1
+    si = names.index(next(n for n in names if n.startswith("solid"))) + 1
+    assert float(p[idx == di].mean()) > float(p[idx == si].mean()) + 0.3
+

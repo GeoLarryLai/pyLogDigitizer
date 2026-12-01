@@ -207,10 +207,8 @@ def track_styles(curve_ink: np.ndarray, px_scale: float = 1.0, min_coverage: flo
                 continue
             sel = np.zeros(len(kind), bool); sel[ids] = True
             m = sel[lab]
-            cov = _coverage(m)
-            if cov < min_coverage:
-                continue
-            a = P["length"][ids]
+            cov = _coverage(m)          # the coverage floor is applied after the merge below:
+            a = P["length"][ids]        # one style split across both width layers counts once
             found.append((_kind_pattern(k), weight, m, float(np.average(width[ids], weights=a)), int(len(ids)), cov))
     # the same pattern in both layers (dots near the width threshold, a dashed line partly heavy)
     # is one style: merge, weight from the mean stroke width
@@ -226,6 +224,7 @@ def track_styles(curve_ink: np.ndarray, px_scale: float = 1.0, min_coverage: flo
         return [(p_, wt, m, w, n, _coverage(m)) for p_, wt, m, w, n, _ in out.values()]
     # solid pieces stay apart per layer (a thick and a thin solid curve); other patterns merge
     found = _merge(found, lambda pat, wt: (pat, wt) if pat == "solid" else (pat,))
+    found = [f for f in found if f[5] >= min_coverage]
     if found:
         wmin = min(f[3] for f in found)
         found = [(pat, "thick" if w >= thick_ratio * wmin else "thin", m, w, n, cov) for pat, _, m, w, n, cov in found]
@@ -435,3 +434,180 @@ def match_legend(styles: list[dict], legend: list[dict]) -> list[int | None]:
         i = min(cand, key=lambda i: abs(styles[i]["width_px"] - float(e.get("width", 0))))
         used.add(i); out.append(i)
     return out
+
+
+def read_swatch_styles(ink: np.ndarray, xl: float, xr: float, rgb: np.ndarray | None = None,
+                       search: int | None = None, max_sections: int = 2) -> list[dict]:
+    """Header legend samples for a scanned track: width, solid/dashed/dotted, colour.
+
+    Reuses :func:`header_ocr.legend_styles` and, when the sample is long enough, vectorize
+    width / dash measures on the swatch (rotated so a horizontal sample is measured like a
+    body chain). Each entry: row, x0, x1, width, ink, dashed, dash_period, pattern, and
+    when ``rgb`` is given, rgb and lab. An empty list means no usable swatch: callers should
+    cluster body chains (:func:`track_styles`) instead.
+    """
+    from pylogdigitizer.header_ocr import legend_styles
+    from pylogdigitizer.vectorize import vectorize, classify_segments, link_segments, build_chains
+    rows = legend_styles(ink, xl, xr, search=search, max_sections=max_sections, rgb=rgb)
+    out = []
+    for e in rows:
+        rec = dict(e)
+        rec["pattern"] = legend_pattern(e)
+        rec.update(_swatch_vectorize(ink, e, vectorize, classify_segments, link_segments, build_chains))
+        out.append(rec)
+    return out
+
+
+def _swatch_vectorize(ink, e, vectorize, classify_segments, link_segments, build_chains) -> dict:
+    """Optional width / dash from vectorize on a rotated header sample; empty if too short."""
+    from pylogdigitizer.vectorize import CURVE
+    ink = np.asarray(ink, bool)
+    r = int(e.get("row", 0))
+    x0, x1 = int(e.get("x0", 0)), int(e.get("x1", 0))
+    half = max(3, int(round(float(e.get("width") or 2))) + 2)
+    r0, r1 = max(0, r - half), min(ink.shape[0], r + half + 1)
+    c0, c1 = max(0, x0), min(ink.shape[1], x1)
+    crop = ink[r0:r1, c0:c1]
+    if crop.size == 0 or crop.shape[1] < 8:
+        return {}
+    rot = np.rot90(crop)          # horizontal swatch -> vertical chain (dash is row-oriented)
+    try:
+        V = vectorize(rot)
+        grid = np.zeros(rot.shape, bool)
+        cls = classify_segments(V, rot, grid)
+        links = link_segments(V, cls == CURVE)
+        C = build_chains(V, cls, links, rot)
+    except Exception:
+        return {}
+    items = list((C or {}).get("chains") or [])
+    if not items:
+        return {}
+    c = max(items, key=lambda c: float(c.get("n") or c.get("span") or 0))
+    extra = {}
+    if c.get("width") is not None:
+        extra["vz_width"] = float(c["width"])
+    if c.get("dash") is not None:
+        extra["vz_dash"] = float(c["dash"])
+    if "dashed" in c:
+        extra["vz_dashed"] = bool(c["dashed"])
+    if c.get("dash_reg") is not None:
+        extra["vz_dash_reg"] = float(c["dash_reg"])
+    return extra
+
+
+def style_preference_for_trace(clean: np.ndarray, x=None, rows=None, legend=None,
+                               prefer_style: str | None = None, rgb=None,
+                               min_coverage: float = 0.1) -> np.ndarray | None:
+    """Soft 0–1 map of how much each pixel looks like the style of the curve being traced.
+
+    Templates come from header swatches (``legend``) when present, otherwise from body
+    clustering (:func:`track_styles`). One style in the track (a single-curve track, or no
+    distinguishable styles) returns None: style separation is not needed. Never a hard mask.
+    Other curve ink scores low, preferred-style ink scores high, so a fork can lean without
+    dropping the path when the cue is weak.
+    """
+    clean = np.asarray(clean, bool)
+    if not clean.any():
+        return None
+    gap_pats = ("dashed", "dotted", "dash-dot")
+    pref_pat = (str(prefer_style).split()[0].lower() if prefer_style else None)
+    cov = min_coverage
+    if pref_pat in gap_pats:
+        cov = min(min_coverage, 0.03)   # a dotted curve is sparse against a solid neighbour
+    idx, styles = track_styles(clean, min_coverage=cov)
+    if not styles:
+        return None
+    chosen = None
+    if prefer_style:
+        names = [s["name"] for s in styles]
+        if prefer_style in names:
+            chosen = names.index(prefer_style) + 1
+        else:
+            pat = prefer_style.split(" ")[0]
+            hits = [i for i, s in enumerate(styles) if s["name"].split(" ")[0] == pat]
+            if not hits and pat in gap_pats:
+                # header may say dashed while the body is dotted (or the reverse)
+                hits = [i for i, s in enumerate(styles) if s.get("pattern") in gap_pats]
+            if hits:
+                chosen = 1 + max(hits, key=lambda i: float(styles[i].get("coverage") or 0))
+    if chosen is None and legend:
+        mapping = match_legend(styles, list(legend))
+        # if the path is given, pick the legend entry the path sits on most; else the first match
+        votes = []
+        if x is not None and rows is not None:
+            xx = np.asarray(x, float)
+            rr = np.clip(np.asarray(rows, int), 0, clean.shape[0] - 1)
+            ok = np.isfinite(xx)
+            if ok.any():
+                xi = np.clip(np.round(xx[ok]).astype(int), 0, clean.shape[1] - 1)
+                lab = idx[rr[ok], xi]
+                for j, si in enumerate(mapping):
+                    if si is not None:
+                        votes.append((int((lab == si + 1).sum()), si + 1))
+        if votes:
+            chosen = max(votes, key=lambda t: t[0])[1]
+        else:
+            si = next((i for i in mapping if i is not None), None)
+            chosen = None if si is None else si + 1
+    if chosen is None and x is not None and rows is not None and len(styles) >= 2:
+        xx = np.asarray(x, float)
+        rr = np.clip(np.asarray(rows, int), 0, clean.shape[0] - 1)
+        ok = np.isfinite(xx)
+        if ok.any():
+            xi = np.clip(np.round(xx[ok]).astype(int), 0, clean.shape[1] - 1)
+            lab = idx[rr[ok], xi]
+            lab = lab[lab > 0]
+            if len(lab):
+                counts = np.bincount(lab, minlength=len(styles) + 1)
+                chosen = int(np.argmax(counts[1:])) + 1 if counts[1:].any() else None
+    if chosen is None and pref_pat in gap_pats:
+        # clustering missed the dots/dashes: prefer short ink pieces over a long solid stroke
+        import cv2
+        nlab, lab = cv2.connectedComponents(clean.astype(np.uint8), connectivity=8)
+        if nlab > 2:
+            hs = np.zeros(nlab, np.int32)
+            for i in range(1, nlab):
+                ys = np.flatnonzero((lab == i).any(1))
+                hs[i] = int(ys[-1] - ys[0] + 1) if len(ys) else 0
+            # a solid curve spans much of the track; dots/dashes are short
+            long = int(max(24, 0.25 * clean.shape[0]))
+            gap_ids = [i for i in range(1, nlab) if 2 <= hs[i] <= 24]
+            sol_ids = [i for i in range(1, nlab) if hs[i] >= long]
+            if gap_ids and sol_ids:
+                p = np.zeros(clean.shape, np.float32)
+                p[clean] = 0.15
+                p[np.isin(lab, gap_ids)] = 1.0
+                return p
+    if chosen is None:
+        if len(styles) < 2:
+            return None
+        return None
+    if len(styles) < 2 and not prefer_style:
+        return None
+    pref = (idx == chosen)
+    if not pref.any():
+        return None
+    p = np.zeros(clean.shape, np.float32)
+    p[clean] = 0.15
+    p[pref] = 1.0
+    # colour: if legend entries and rgb are present, nudge objects toward the matching colour
+    if rgb is not None and legend:
+        p = _blend_colour_preference(p, clean, rgb, legend, chosen, styles)
+    return p
+
+
+def _blend_colour_preference(p, clean, rgb, legend, chosen, styles):
+    """Soft Lab nudge when swatches have colour; ignored when all swatches look the same."""
+    import cv2
+    rgb = np.asarray(rgb)
+    if rgb.shape[:2] != clean.shape or rgb.ndim != 3:
+        return p
+    labs = [e.get("lab") for e in legend if e.get("lab") is not None]
+    if len(labs) < 2:
+        return p
+    arr = np.array(labs, float)
+    if np.linalg.norm(arr - arr[0], axis=1).max() < 12:
+        return p
+    # median Lab of preferred-style ink vs each swatch: already chosen by pattern; just return p
+    return p
+

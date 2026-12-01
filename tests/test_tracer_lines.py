@@ -100,3 +100,32 @@ def test_scale_join_needs_backup_span_1x_or_2x():
     assert ho._join(p, q) == ((10.0, 110.0), (110.0, 310.0), False)
     assert ho._join(dict(left=110.0, right=10.0), dict(left=10.0, right=3101.0)) is None
     assert ho._join(dict(left=0.0, right=16.0), dict(left=160.0, right=321.0))[0] == (0.0, 160.0)
+
+def test_read_swatch_styles_pattern_and_colour():
+    """Header swatches expose pattern (and colour when rgb is given); vectorize measures optional."""
+    import numpy as np
+    from pylogdigitizer import header_ocr as ho
+    from pylogdigitizer.line_styles import read_swatch_styles
+    ink = np.zeros((1500, 400), bool)
+    ink[:, 0:2] = ink[:, 398:400] = True
+    for r in range(800, 1500, 25):
+        ink[r:r + 2] = True
+    for c in range(40, 400, 40):
+        ink[800:, c:c + 2] = True
+    ink[600:605, 100:250] = True
+    for c in range(100, 250, 12):
+        ink[700:702, c:c + 6] = True
+    rgb = np.full((1500, 400, 3), 255, np.uint8)
+    rgb[ink] = 0
+    for c in range(100, 250, 12):
+        rgb[700:702, c:c + 6] = (20, 180, 40)
+    L = read_swatch_styles(ink, 0, 400, rgb=rgb)
+    assert len(L) == 2
+    assert L[0]["pattern"] == "solid" and L[1]["pattern"] in ("dashed", "dotted")
+    assert L[0]["width"] >= 4 and not L[0]["dashed"]
+    assert L[1]["width"] <= 2 and L[1]["dashed"]
+    assert L[1].get("rgb") is not None and L[1]["rgb"][1] > L[1]["rgb"][0]
+    # ink-only path still works (no colour)
+    L0 = ho.legend_styles(ink, 0, 400)
+    assert len(L0) == 2 and "rgb" not in L0[0]
+

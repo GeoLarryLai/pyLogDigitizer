@@ -57,6 +57,21 @@ def _meta_from_row(c) -> dict:
                 type=v("scale_type") or "linear", backup=tuple(bk) if bk else None, header=c.get("label", ""))
 
 
+def _body_start(L, tracks: dict) -> int:
+    """First row of the log body: where the tracks' vertical grid begins (the header -> log
+    transition) at or above the layout probe row. The probe row itself is only a row inside the
+    body, often far below its top; starting there would leave part of the log out of the
+    line-style count. Never later than the probe row."""
+    from pylogdigitizer.header_ocr import _grid_starts
+    pr = int(L.probe_row or 0)
+    starts = []
+    for xl, xr in tracks.values():
+        g = [y for y in _grid_starts(np.asarray(L.ink[:, int(xl):int(xr)], bool)) if y <= pr]
+        if g:
+            starts.append(max(g))
+    return int(max(starts)) if starts else pr
+
+
 def identify_curves(scan, L, header=None, rgb=None, palette=None, min_coverage: float = 0.25,
                     split_styles: bool = True) -> dict:
     """All curves of the sheet: dict(kind, labels, names, base, body_rows, tracks, palette, curves).
@@ -120,7 +135,7 @@ def identify_curves(scan, L, header=None, rgb=None, palette=None, min_coverage: 
                    palette={k: tuple(int(x) for x in v) for k, v in pal.items()})
     else:
         y_hdr = [w["y1"] for t in ((header or {}).get("tracks") or {}).values() for w in t.get("words", [])]
-        body = (int(max([L.probe_row or 0] + [y + 10 for y in y_hdr])), int(L.ink.shape[0]))
+        body = (int(max([_body_start(L, tracks)] + [y + 10 for y in y_hdr])), int(L.ink.shape[0]))
         sug = ls.suggest_line_styles(L.ink, tracks, body, min_coverage=min_coverage)
         base = ls.make_style_base(L.ink, sug)
         k = 0

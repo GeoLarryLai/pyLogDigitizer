@@ -26,13 +26,13 @@ from pathlib import Path
 
 import numpy as np
 
-from pylogdigitizer.header_ocr.mnemonics import CURVES, UNITS, LAS_UNIT_ALIASES, COMPATIBLE_UNITS
+from pylogdigitizer.header_ocr.mnemonics import CURVES, UNITS, LAS_UNIT_ALIASES, COMPATIBLE_UNITS, CUSTOM_ALIASES, register_aliases
 
 from pylogdigitizer.header_ocr.from_lines import printed_name, propose_curves_from_lines, apply_curve_fixes, merge_backup_rows
 
 __all__ = ["ocr_region", "propose_curves", "lookup_mnemonic", "match_mnemonic", "parse_unit",
-           "parse_number", "fit_scale", "find_header_box", "propose_header", "to_runs",
-           "normalize_las_unit", "units_match", "REVIEW_THRESHOLD",
+           "parse_number", "fit_scale", "scale_frac_from_points", "find_header_box", "propose_header", "to_runs",
+           "normalize_las_unit", "units_match", "REVIEW_THRESHOLD", "register_aliases",
            "printed_name", "propose_curves_from_lines", "apply_curve_fixes", "merge_backup_rows"]
 
 REVIEW_THRESHOLD = 0.75          # field confidence below this -> needs_review
@@ -67,34 +67,85 @@ def _alpha_tokens(text: str) -> list[str]:
         letters = sum(c.isalpha() for c in w)
         if letters == 0:
             continue
-        if letters >= len(w) / 2:
-            w = w.translate(_ALPHA_FIX)
-        w = re.sub(r"[^A-Z]", "", w)
-        if w:
+        if letters >= len(w) / 2 and not re.fullmatch(r"[A-Z0-9]*[A-Z]\d+", w):
+            w = w.translate(_ALPHA_FIX)           # do not turn LL8/R16 into LLB/RI6
+        w = re.sub(r"[^A-Z0-9]", "", w)          # keep R16, LL8, N64; bare numbers already skipped
+        if w and not w.isdigit():
             out.append(w)
     return out
 
 
-def _phrase_table() -> list[tuple[str, str, bool]]:
+def _phrase_table(extra: dict[str, str] | None = None) -> list[tuple[str, str, bool]]:
     rows = []
     for m, d in CURVES.items():
         rows += [(a, m, False) for a in d["aliases"]]
         rows += [(p, m, True) for p in d["phrases"]]
+    for src in (CUSTOM_ALIASES, extra or {}):
+        rows += [(k, v, " " in k) for k, v in src.items()]
     return rows
 
 
-_PHRASES = _phrase_table()
+def _es_spacing_inches(text: str) -> float | None:
+    """Electrode spacing in inches from ES header text (AM 16\", 64 IN, 18'8\", OA 13'10\")."""
+    t = text.upper().replace("′", "'").replace("’", "'").replace("″", '"').replace("”", '"')
+    m = re.search(r"\b(\d+)\s*(?:'|FT|FEET|FOOT)\s*(\d+)\s*(?:\"|IN|INS|INCHES|INCH)?", t)
+    if m:
+        return int(m.group(1)) * 12 + int(m.group(2))
+    m = re.search(r"\b(?:AO|OA)\s*(\d+)\s*(?:'|FT|FEET|FOOT)\b", t)
+    if m:
+        return int(m.group(1)) * 12
+    m = re.search(r"\b(?:AM\s*)?(\d+)\s*(?:\"|INCHES\b|INCH\b|INS\b|IN\b)", t)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"\bAM\s*(\d+)\b", t)
+    if m:
+        return int(m.group(1))
+    return None
 
 
-def match_mnemonic(text: str, min_score: float = 0.8) -> tuple[str | None, float]:
+_ES_OTHER = re.compile(r"LATEROLOG|INDUCTION|\bIL[DM]\b|\bLL[DS]\b|\bSFL|\bMSFL|\bGUARD\b")
+_ES_LAT = re.compile(r"\bLATERAL\b|\bRLAT\b|\bLT\b|\bR18\b|\b(?:AO|OA)\b")
+_ES_SHORT = re.compile(r"SHORT\s+NORMAL|\bSN\b|AMPLIFIED\s+SHORT")
+_ES_LONG = re.compile(r"LONG\s+NORMAL|\bLN\b")
+_ES_NORM = re.compile(r"\bNORMAL\b|\bNORM\b")
+
+
+def _es_mnemonic(text: str) -> str | None:
+    """Map electrical-survey header wording to SN, LN or RLAT, else None.
+
+    Spacing: 10–16\" (or AM 10–16) -> SN; 32–64\" and longer normals (e.g. 81\") -> LN;
+    unlabeled NORMAL defaults to SN (the usual 16\" short normal). AO/OA with a foot spacing
+    is a lateral. Does not map NORMAL or LATERAL to ILD, and ignores laterolog / induction lines.
+    """
+    t = text.upper().replace("′", "'").replace("’", "'").replace("″", '"')
+    if _ES_OTHER.search(t):
+        return None
+    lat, short, long_, norm = _ES_LAT.search(t), _ES_SHORT.search(t), _ES_LONG.search(t), _ES_NORM.search(t)
+    inches = _es_spacing_inches(t)
+    if lat and not (short or long_ or norm):
+        return "RLAT"
+    if long_ or (norm and inches is not None and inches >= 32):
+        return "LN"
+    if short or (norm and inches is not None and 10 <= inches <= 16):
+        return "SN"
+    if norm and not lat:
+        return "SN"
+    return None
+
+
+def match_mnemonic(text: str, min_score: float = 0.8,
+                   extra_aliases: dict[str, str] | None = None) -> tuple[str | None, float]:
     """Best canonical mnemonic for a header line and a 0..1 match score (fuzzy, OCR tolerant).
     Short aliases (<= 3 letters) must match a whole token exactly; longer aliases and phrases are
-    compared with difflib ratios over windows of the line's tokens. Longer phrases win ties."""
+    compared with difflib ratios over windows of the line's tokens. Longer phrases win ties.
+    ES-log wording (SHORT/LONG NORMAL, LATERAL, AM/AO spacing) is resolved to SN, LN or RLAT
+    when it is more specific than generic RES. ``extra_aliases`` is an optional phrase->mnemonic
+    map for this call; :func:`register_aliases` sets a process-wide map."""
     toks = _alpha_tokens(text)
     if not toks:
         return None, 0.0
     best, best_key = (None, 0.0), -1.0
-    for phrase, mnem, is_phrase in _PHRASES:
+    for phrase, mnem, is_phrase in _phrase_table(extra_aliases):
         pt = phrase.split()
         n = len(pt)
         if n == 1 and len(phrase) <= 3:
@@ -115,13 +166,18 @@ def match_mnemonic(text: str, min_score: float = 0.8) -> tuple[str | None, float
         key = s + 0.03 * n + (0.01 if is_phrase else 0)
         if key > best_key:
             best, best_key = (mnem, round(float(s), 3)), key
+    es = _es_mnemonic(text)
+    if es and best[0] in (None, "RES", "SN", "LN", "RLAT"):
+        explicit = bool(_es_spacing_inches(text) or _ES_SHORT.search(text.upper())
+                        or _ES_LONG.search(text.upper()) or _ES_LAT.search(text.upper()))
+        return es, max(best[1], 0.95 if explicit else 0.9)
     return best
 
 
-def lookup_mnemonic(text: str) -> str | None:
-    """Canonical curve mnemonic (GR, SP, CALI, RHOB, NPHI, DT, ILD, ...) for a printed header
-    label or LAS mnemonic, or None. Tolerates OCR errors ("GAMMA RAV", "NPHl", "C0MPENSATED")."""
-    return match_mnemonic(text)[0]
+def lookup_mnemonic(text: str, extra_aliases: dict[str, str] | None = None) -> str | None:
+    """Canonical curve mnemonic (GR, SP, CALI, RHOB, NPHI, DT, ILD, SN, LN, RLAT, ...) for a
+    printed header label or LAS mnemonic, or None. Tolerates OCR errors ("GAMMA RAV", "NPHl")."""
+    return match_mnemonic(text, extra_aliases=extra_aliases)[0]
 
 
 _UNIT_KEYS = sorted(UNITS, key=len, reverse=True)
@@ -459,6 +515,52 @@ def fit_scale(points, x_left: float, x_right: float, grid_kind: str | None = Non
                 n_labels=len(pts))
 
 
+def scale_frac_from_points(points, grid_frac=None, end_tick=None, max_span: float = 0.8,
+                           end_tol: float = 0.12) -> list[float] | None:
+    """Column window as a fraction of track width, or None when it is not clearly narrower.
+
+    ``points``: ``(fraction, value)`` or bare fractions of the printed numbers. ``grid_frac``:
+    vertical grid-line positions as fractions (snapped to the nearest). ``end_tick``: an extra
+    fraction for a terminating grid tick past the last number. Auto-apply only when both ends
+    of the window have a number or tick within ``end_tol`` and the span is at most ``max_span``.
+    Incomplete OCR (numbers only in the middle) returns None.
+    """
+    fr = []
+    for p in points or []:
+        if isinstance(p, (int, float)):
+            fr.append(float(p))
+        else:
+            fr.append(float(p[0]))
+    if end_tick is not None and np.isfinite(end_tick):
+        fr.append(float(end_tick))
+    fr = [f for f in fr if np.isfinite(f)]
+    if len(fr) < 2:
+        return None
+
+    def snap(f):
+        if not grid_frac:
+            return float(np.clip(f, 0.0, 1.0))
+        g = np.asarray(grid_frac, float)
+        return float(np.clip(g[int(np.argmin(np.abs(g - f)))], 0.0, 1.0))
+
+    lo, hi = snap(min(fr)), snap(max(fr))
+    if hi < lo:
+        lo, hi = hi, lo
+    if (hi - lo) < 0.08 or (hi - lo) > max_span + 1e-9:
+        return None
+    near = lambda end: any(abs(f - end) <= end_tol for f in fr) or (
+        end_tick is not None and abs(float(end_tick) - end) <= end_tol)
+    # min/max of the points always sit at the window ends, so that alone is not enough:
+    # mid-only OCR (two numbers in the middle) would look complete. Require a mark at
+    # both ends and that one end is at a track edge (a printed scale column starts or
+    # ends at an edge).
+    if not (near(lo) and near(hi)):
+        return None
+    if min(lo, 1.0 - hi) > end_tol:
+        return None
+    return [round(lo, 4), round(hi, 4)]
+
+
 def _plausible(mnem: str | None, left: float, right: float) -> bool:
     if not mnem or mnem not in CURVES:
         return True
@@ -509,7 +611,8 @@ def _field(value, conf: float) -> dict:
 
 
 def propose_curves(ocr_tokens: list[dict], x_left: float | None = None, x_right: float | None = None,
-                   grid_kind: str | None = None, track: str | None = None) -> list[dict]:
+                   grid_kind: str | None = None, track: str | None = None,
+                   extra_aliases: dict[str, str] | None = None) -> list[dict]:
     """Turn OCR words of ONE track's header box into curve proposals.
 
     Each proposal: {track, mnemonic, unit, scale_left, scale_right, scale_type, backup} where every
@@ -530,7 +633,7 @@ def propose_curves(ocr_tokens: list[dict], x_left: float | None = None, x_right:
         toks = set(_alpha_tokens(text))
         if toks & _STOP:
             continue
-        m, s = match_mnemonic(" ".join(w["text"] for w in ln if parse_number(w["text"]) is None))
+        m, s = match_mnemonic(text, extra_aliases=extra_aliases)
         if m is not None:
             oc = float(np.mean([w["conf"] for w in ln])) / 100
             names.append(dict(y=_line_y(ln), mnem=m, score=s, ocr=oc, text=text, line=ln))
@@ -563,7 +666,7 @@ def propose_curves(ocr_tokens: list[dict], x_left: float | None = None, x_right:
         both_clear = n["mnem"] != (merged[-1]["mnem"] if merged else None) and \
             min(n["score"], merged[-1]["score"] if merged else 0) >= 0.95     # two distinct labels
         if merged and n["y"] - merged[-1]["y"] < 2.2 * hmed and not both_clear:
-            m2, s2 = match_mnemonic(merged[-1]["text"] + " " + n["text"])
+            m2, s2 = match_mnemonic(merged[-1]["text"] + " " + n["text"], extra_aliases=extra_aliases)
             if m2 is not None and s2 >= max(merged[-1]["score"], n["score"]) - 0.02:
                 merged[-1].update(mnem=m2, score=s2, text=merged[-1]["text"] + " " + n["text"],
                                   line=merged[-1]["line"] + n["line"])
@@ -683,7 +786,23 @@ def propose_curves(ocr_tokens: list[dict], x_left: float | None = None, x_right:
                                                     if main else []),
                                       single_labels=[(round((nl["pts"][0][0] - x_left) / (x_right - x_left), 3),
                                                       nl["pts"][0][1]) for nl in p["nums"] if len(nl["pts"]) == 1])))
-    return _share_track_scales(_merge_same_curve(out))
+    return _attach_scale_frac(_share_track_scales(_merge_same_curve(out)))
+
+
+def _attach_scale_frac(props: list[dict]) -> list[dict]:
+    """Derive a column window when the printed numbers clearly occupy only part of the track.
+
+    Incomplete OCR (numbers only in the middle, or a full-track span) leaves the field unset
+    so a window is not auto-applied; a confirmed profile ``scale_frac`` can still be used.
+    """
+    grid = [i / 10 for i in range(11)]
+    for p in props:
+        pts = (p.get("evidence") or {}).get("scale_points") or []
+        fr = scale_frac_from_points(pts, grid_frac=grid)
+        if fr:
+            p["scale_frac"] = fr
+            p.setdefault("evidence", {})["scale_frac"] = fr
+    return props
 
 
 def _share_track_scales(props: list[dict]) -> list[dict]:
@@ -813,7 +932,8 @@ def _load_top(path, max_rows: int = 20000):
 
 def propose_header(source, layout=None, backend="auto", max_workers: int = 4,
                    max_rows: int = 20000, parse: str = "default",
-                   labels=None, label_names=None) -> dict:
+                   labels=None, label_names=None,
+                   extra_aliases: dict[str, str] | None = None) -> dict:
     """OCR the track headers of a scan and return proposals (nothing is applied).
 
     source: scan path (or a bool ink array). layout: optional workflows.Layout to reuse its deskewed
@@ -858,7 +978,8 @@ def propose_header(source, layout=None, backend="auto", max_workers: int = 4,
     out_tracks, flat = {}, []
     for (nm, t, xl, xr, _a, _b), words in zip(jobs, results, strict=True):
         gk = tgd.classify_grid(t)
-        cur = propose_curves(words, xl, xr, gk if gk != "unknown" else None, track=nm)
+        cur = propose_curves(words, xl, xr, gk if gk != "unknown" else None, track=nm,
+                              extra_aliases=extra_aliases)
         for c in cur:
             c["evidence"]["name_y"] = c["evidence"]["name_y"] + y_off
         out_tracks[nm] = dict(x=(xl + x_off, xr + x_off), grid=gk, curves=cur,
@@ -869,7 +990,7 @@ def propose_header(source, layout=None, backend="auto", max_workers: int = 4,
                 header_rows=(top + y_off, bottom + y_off), probe_row=probe + y_off, tracks=out_tracks,
                 curves=flat, runtime_s=round(time.time() - t0, 3),
                 backend=backend if isinstance(backend, str) else getattr(backend, "__name__", "custom"),
-                status="proposed", parse="default")
+                status="proposed", parse="default", extra_aliases=extra_aliases)
     if parse == "lines":
         line_rows = propose_curves_from_lines(result["tracks"], labels, label_names)
         result["line_curves"] = line_rows
@@ -892,7 +1013,8 @@ def apply_word_edits(header: dict, track: str, edits: list[dict]) -> dict:
         words[i].setdefault("ocr_text", words[i]["text"]); words[i].update(text=str(e["text"]).strip(), conf=100.0, corrected=True)
     t["words"] = words
     keep = [w for w in words if w["text"]]
-    t["curves"] = propose_curves(keep, t["x"][0], t["x"][1], t["grid"] if t.get("grid") not in (None, "unknown") else None, track=track)
+    t["curves"] = propose_curves(keep, t["x"][0], t["x"][1], t["grid"] if t.get("grid") not in (None, "unknown") else None, track=track,
+                                extra_aliases=header.get("extra_aliases"))
     header["curves"] = [c for nm in header["tracks"] for c in header["tracks"][nm]["curves"]]
     return header
 
@@ -934,6 +1056,8 @@ def to_runs(header: dict, min_confidence: float = 0.0, scan: str | None = None) 
             r["scale"] = [c["scale_left"]["value"], c["scale_right"]["value"]]
         if c["backup"]["value"] is not None:
             r["backup"] = list(c["backup"]["value"])
+        if c.get("scale_frac"):
+            r["scale_frac"] = list(c["scale_frac"])
         r["needs_review"] = [k for k in ("mnemonic", "unit", "scale_left", "scale_right", "scale_type", "backup")
                              if c[k]["needs_review"]]
         r["confidence"] = round(min(c[k]["confidence"] for k in ("mnemonic", "scale_left", "scale_type")), 3)
@@ -1226,11 +1350,14 @@ def read_track_scales(source, max_rows: int = 20000, backend="auto") -> dict:
 
 
 # ----------------------------------------------------------------------------- legend line styles
-def legend_styles(ink: np.ndarray, xl: float, xr: float, search: int | None = None, max_sections: int = 2) -> list[dict]:
+def legend_styles(ink: np.ndarray, xl: float, xr: float, search: int | None = None, max_sections: int = 2,
+                  rgb: np.ndarray | None = None) -> list[dict]:
     """Line-style samples drawn in a track's header legend (one short line per curve: solid /
     dashed / dotted, thin / heavy), top to bottom: [{row, x0, x1, width (stroke thickness px),
-    ink (share of the sample's length inked), dashed, dash_period}]. len() = number of curves the
-    legend shows (0 = no legend found: callers fall back to auto-detect)."""
+    ink (share of the sample's length inked), dashed, dash_period}]. When ``rgb`` is the same
+    sheet in colour (H×W×3, RGB), each sample also gets ``rgb`` and ``lab`` (median ink colour).
+    len() = number of curves the legend shows (0 = no legend found: callers fall back to
+    auto-detect / body clustering)."""
     import cv2
     xl, xr = int(xl), int(xr); W = xr - xl
     tink = ink[:, xl:xr]
@@ -1259,9 +1386,33 @@ def legend_styles(ink: np.ndarray, xl: float, xr: float, search: int | None = No
             th = float(np.median(seg.sum(axis=0)[prof])) if prof.any() else 0.0
             gaps = np.flatnonzero(np.diff(prof.astype(np.int8)) == 1)
             period = float(np.median(np.diff(gaps))) if len(gaps) >= 3 else 0.0
-            out.append(dict(row=int(top + y), x0=int(xl + x), x1=int(xl + x + w), width=th, ink=inkf,
-                            dashed=inkf < 0.85, dash_period=period))
+            rec = dict(row=int(top + y), x0=int(xl + x), x1=int(xl + x + w), width=th, ink=inkf,
+                       dashed=inkf < 0.85, dash_period=period)
+            if rgb is not None:
+                rec.update(_swatch_colour(rgb, rec["row"], rec["x0"], rec["x1"], max(2, int(round(th / 2)) + 2)))
+            out.append(rec)
         if out:
             break
     out.sort(key=lambda d: d["row"])
     return out
+
+
+def _swatch_colour(rgb: np.ndarray, row: int, x0: int, x1: int, half: int = 4) -> dict:
+    """Median RGB / CIE Lab of non-white pixels in a short header sample (empty dict if none)."""
+    import cv2
+    rgb = np.asarray(rgb)
+    if rgb.ndim != 3 or rgb.shape[-1] < 3:
+        return {}
+    r0, r1 = max(0, int(row) - int(half)), min(rgb.shape[0], int(row) + int(half) + 1)
+    c0, c1 = max(0, int(x0)), min(rgb.shape[1], int(x1))
+    chip = rgb[r0:r1, c0:c1, :3]
+    if chip.size == 0:
+        return {}
+    pix = chip.reshape(-1, 3)
+    ink = pix[pix.max(axis=1) < 230]
+    if len(ink) < 3:
+        ink = pix
+    med = np.median(ink, axis=0)
+    lab = cv2.cvtColor(med.reshape(1, 1, 3).astype(np.uint8), cv2.COLOR_RGB2LAB)[0, 0]
+    return dict(rgb=(int(med[0]), int(med[1]), int(med[2])),
+                lab=(float(lab[0]), float(lab[1]), float(lab[2])))

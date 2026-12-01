@@ -1,0 +1,25 @@
+# Public KGS showcase wells (not bundled in example_data/). Used by the app catalog when the
+# scans and LAS are present under data_dir, and as the place to record header / inferred scales.
+# Only scale facts and a short note go here (track, scale ends, backup); layout is detected.
+#   scale_source: header = read from the scan header; las = inferred from the paired LAS
+#     vs the trace, because the printed numbers were unreadable; assumed = convention, not verified.
+# These wells are public Kansas Geological Survey material. BATES is local-only test data and
+# is not listed here.
+profile: kansas_kgs
+data_dir: example_data
+defaults: {scale_type: linear, use_hatch: false, wrap_side: right}
+wells:
+  - name: EWY_Dan_5
+    dir: EWY_Dan_5_15-083-10270
+    las: EWY.las
+    api: 15-083-10270
+    runs:
+      - {scan: EWY_DAN_5.tif, curve: GR, track: track1, scale: [0, 120], backup: [120, 240], wrap_side: right, use_hatch: true, scale_source: header, note: "Schlumberger Laterolog Gamma Ray; printed GAMMA RAY 0-120 API, hatched backup 120-240"}
+      - {scan: EWY_DAN_5.tif, curve: COND, track: track2, scale: [2000, 0], scale_type: linear, scale_source: header, note: "LATEROLOG conductivity 2000-1000-0 mmho/m, left to right (linear; 1000 is mid-track)"}
+      - {scan: EWY_DAN_5.tif, curve: RES, track: track2, scale_source: assumed, scale_frac: [0, 0.5], note: "LATEROLOG resistivity, printed 0 at the left edge to infinity at mid-track (ohm-m). The printed numbers occupy the left half of track 2 (scale_frac 0–0.5), confirmed from the header (not from the LAS). Not a full-track reciprocal of COND (COND's 0 is at the right edge). Finite log ends are not stored here because the mid-track end is infinity."}
+  - name: SHUMWAY_4
+    dir: SHUMWAY_4_15-159-72403
+    las: SHUMWAY.las
+    api: 15-159-72403
+    runs:
+      - {scan: SHUMWAY_4.tif, curve: GR, track: track1, scale: [10, 110], backup: [110, 210], wrap_side: right, use_hatch: false, scale_source: las, note: "Welex Radiation Guard Log. Header digits unreadable. Scale inferred from the public KGS LAS (GR 3540-3624 ft) vs the straightened trace: 10 API/div, 10 divisions, zero 1 division left of the left track border (10-110), wrap onto 110-210. Same printed header and 10-division grid on the upper and lower halves."}
