@@ -139,10 +139,8 @@ A vector PDF is recognised automatically; the tracing steps are hidden and the a
 ![IBDP CCS1 vector PDF in the local browser app](image/app_demo_vector_ccs1.gif)
 *IBDP CCS1 vector PDF in the app: the file is recognised as a vector PDF, so tracing is skipped and it goes straight to checking and saving, here against the LAS it was plotted from. The loading wait is sped up.*
 
-<video controls width="100%" poster="image/app_step1_stages_shumway.jpg">
-  <source src="image/pyLogDigitizer_0.5.0_app_720p.mp4" type="video/mp4">
-</video>
-*A 0.5.0 walkthrough (captions only, about 57 s): SHUMWAY 4 from the distorted scan to the straightened sheet with the grid corrected, the printed grid removed, the trace along the curve's own ink with its curve anchors turned on, and the check against the official LAS; then the same stages on EWY Dan 5, the two scales of track 2 in the header, two curves in that track told apart by line style, and the LAS file saved; last, a third scan where the app finds a solid line and a dotted line in one track and marks the ink of each.*
+![A 0.5.0 walkthrough of the local browser app](image/pyLogDigitizer_0.5.0_app.gif)
+*A 0.5.0 walkthrough (captions only, about 57 s): SHUMWAY 4 from the distorted scan to the straightened sheet with the grid corrected, the printed grid removed, the trace along the curve's own ink with its curve anchors turned on, and the check against the official LAS; then the same stages on EWY Dan 5, the two scales of track 2 in the header, two curves in that track told apart by line style, and the LAS file saved; last, a third scan where the app finds a solid line and a dotted line in one track and marks the ink of each. The [walkthrough video](image/pyLogDigitizer_0.5.0_app_720p.mp4) is also in the repository.*
 
 ## Notebooks
 
