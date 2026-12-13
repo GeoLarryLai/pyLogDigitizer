@@ -14,7 +14,7 @@
 
 ## Installation
 
-Requires Python 3.10 or newer.
+Requires Python 3.10 or newer (3.10 to 3.13 on Intel Macs, because onnxruntime has no Intel Mac build for Python 3.14).
 
 **From PyPI**
 

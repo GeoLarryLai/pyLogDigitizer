@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pylogdigitizer"
-version = "0.6.0"
+version = "0.6.1"
 description = "Digitize scanned paper well logs and digital-print PDF logs into LAS files"
 readme = "README-pypi.md"
 requires-python = ">=3.10"
@@ -17,6 +17,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: Rust",
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering",
