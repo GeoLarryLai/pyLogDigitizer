@@ -468,6 +468,11 @@ class AssistedSession:
             anc.append((float(seed[0]), float(self.sheet_to_panel(seed[0], seed[1]))))
         ppf = self.dm.px_per_ft if self.dm is not None else None
         tkw = dict(self.trace_kw)
+        hybrid = bool(tkw.pop("hybrid", True))
+        if hybrid:      # 0.6.0 default: the stiff trace first (hybrid_trace), then H where it is unsure
+            from pylogdigitizer.hybrid_trace import stiff_trace_kw
+            for k, v in stiff_trace_kw(self.curve).items():
+                tkw.setdefault(k, v)
         tkw.setdefault("reseed_edge_wraps", True)
         if self._prob_map is not None and tkw.get("cost_mode", "conventional") != "conventional":
             tkw.setdefault("prob_map", self._prob_map)
@@ -513,7 +518,12 @@ class AssistedSession:
                 self._rebuild_cost(); self._retrace_rows(0, len(self.T["path_padded"]) - 1)
             if seed is not None or anchors_panel:
                 self.anchors = [self._snapped(a) if 0 <= a[1] < self.width else a for a in self.anchors]
-        self._update_values(); self.history.append("auto_trace")
+        self._update_values()
+        self.hybrid_stats = None
+        if hybrid and nc <= 1 and "cost" in self.T:
+            from pylogdigitizer.hybrid_trace import apply_hybrid
+            self.hybrid_stats = apply_hybrid(self)
+        self.history.append("auto_trace")
         return self
 
     def _clip_sheet_intervals(self, intervals) -> list[tuple[float, float]]:
@@ -641,7 +651,7 @@ class AssistedSession:
     def _window_rows(self, sheet_row: float, window_ft: float) -> tuple[int, int]:
         T = self.T; h = len(T["path_padded"]); k = self._dp(sheet_row)
         ppf = self.dm.px_per_ft if self.dm is not None else 10.0
-        win = max(20, int(window_ft * ppf / T["fy"]))
+        win = max(4, int(window_ft * ppf / T["fy"]))     # the anchor's own effect range (a few DP rows at least)
         ka = [self._dp(r) for r, _ in self.anchors]
         prev = [q for q in ka if q < k]; nxt = [q for q in ka if q > k]
         return max(prev[-1] if prev else 0, k - win, 0), min(nxt[0] if nxt else h - 1, k + win, h - 1)
@@ -867,9 +877,47 @@ class AssistedSession:
         self._null_outside_present()
         self._update_values()
 
-    def _retrace_row_span(self, a: int, b: int):
+    def _retrace_row_span(self, a: int, b: int, trace_fn=None):
         """Re-run the DP tracer on one contiguous DP-row span."""
-        T = self.T; P = T["path_padded"].copy(); h = len(P)
+        base = self.T
+        P = self._span_path(self.T["path_padded"].copy(), a, b, trace_fn)
+        self._set_path(P)
+        self._keep_outside(base, a, b)
+        T = self.T
+        self.last_retrace = dict(dp_rows=(int(a), int(b)), sheet_rows=(float(T["rows"][a]), float(T["rows"][b])))
+
+    def _keep_outside(self, base, a: int, b: int):
+        """After a local re-trace of DP rows a..b: every row outside them keeps its earlier trace
+        (a fix changes only its own effect range; the rest, hybrid splices included, stays as it was)."""
+        T = self.T; h = len(base.get("path_padded", ())); n = len(base.get("rows", ()))
+        if not n or len(T.get("rows", ())) != n or len(T.get("path_padded", ())) != h:
+            return
+        rows = np.asarray(T["rows"], float)
+        dpk = np.clip(np.round((rows - T["row0"]) / T["fy"] - 0.5).astype(int), 0, h - 1)
+        out_n = (dpk < a) | (dpk > b)
+        out_h = np.ones(h, bool); out_h[max(0, a):b + 1] = False
+        for k, v in list(T.items()):
+            old = base.get(k)
+            if not isinstance(v, np.ndarray) or v.ndim != 1 or not isinstance(old, np.ndarray) or old.shape != v.shape:
+                continue
+            m = out_n if len(v) == n else (out_h if len(v) == h else None)
+            if m is None or k == "path_padded" and len(v) != h:
+                continue
+            v = v.copy(); v[m] = old[m]; T[k] = v
+        self._update_values(recheck=False)
+
+    def retrace_spans(self, spans, trace_fn=None):
+        """Re-trace several DP-row spans (ends pinned to the current path) and rebuild the trace once.
+        ``trace_fn``: the DP to use (default ``curve_tracing.trace``)."""
+        P = self.T["path_padded"].copy()
+        for a, b in spans:
+            P = self._span_path(P, int(a), int(b), trace_fn)
+        self._set_path(P)
+        self._null_outside_present(); self._update_values()
+
+    def _span_path(self, P, a: int, b: int, trace_fn=None):
+        """The path P with DP rows a..b re-traced (anchors and drawn-fix ends are hard waypoints)."""
+        T = self.T; h = len(P)
         ends = [p for st in self.strokes for p in (st[0], st[-1])]    # drawn fixes: the path joins their ends
         cons = [(self._dp(r) - a, self._dpx(x)) for r, x in ends + list(self.anchors) if a <= self._dp(r) <= b]
         if a > 0 and not any(c[0] == 0 for c in cons):
@@ -878,14 +926,13 @@ class AssistedSession:
             cons.append((b - a, float(P[b])))
         p = T["params"]
         labs = T["labels"][a:b + 1] if T.get("labels") is not None else None
-        sub = ct.trace(T["cost"][a:b + 1], max_step=p["max_step"], smooth=p["smooth"], seg_weight=p["seg_weight"],
+        sub = (trace_fn or ct.trace)(T["cost"][a:b + 1], max_step=p["max_step"], smooth=p["smooth"], seg_weight=p["seg_weight"],
                        anchors=cons, anchor_tol=1, labels=labs, switch_cost=p["switch_cost"], use=p["use"],
                        paper_jump=p.get("paper_jump", 0.0), paper_free=p.get("paper_free", 0))
         if T.get("wrapped") is not None:     # rows the re-trace moved are read on the main scale again
             T["wrapped"] = np.array(T["wrapped"], bool); T["wrapped"][a:b + 1] &= np.asarray(sub) == P[a:b + 1]
         P[a:b + 1] = sub
-        self._set_path(P)
-        self.last_retrace = dict(dp_rows=(int(a), int(b)), sheet_rows=(float(T["rows"][a]), float(T["rows"][b])))
+        return P
 
     def _set_path(self, P):
         T = self.T
@@ -911,12 +958,13 @@ class AssistedSession:
         N.update(labels=T["labels"], params=T["params"], cost0=T.get("cost0", T["cost"])); self.T = N
         self._update_values()
 
-    def _update_values(self):
+    def _update_values(self, recheck: bool = True):
+        """Values from the trace. recheck=False: read the trace as it is (no edge-wrap reseed, no off-ink null pass)."""
         s = self.scale
         p = (self.T or {}).get("params") or {}
         wrap = p.get("wrap") if p.get("wrap") in ("right", "left") else (s.get("wrap_side") if s else None)
         flag = p["reseed_edge_wraps"] if "reseed_edge_wraps" in p else self.trace_kw.get("reseed_edge_wraps", True)
-        if (flag and wrap in ("right", "left")
+        if (recheck and flag and wrap in ("right", "left")
                 and self.T is not None and self.T.get("wrapped") is not None and self.pan is not None):
             ppf = self.dm.px_per_ft if self.dm is not None else p.get("px_per_ft")
             self.T = ct.reseed_opposite_edge_wraps(self.T, self.pan, wrap, px_per_ft=ppf)
@@ -926,7 +974,8 @@ class AssistedSession:
                 m |= (rows >= r0) & (rows <= r1)
             self.T["wrapped"] = np.asarray(self.T["wrapped"], bool) & ~m
         from pylogdigitizer.curve_tracing import apply_off_ink_null
-        apply_off_ink_null(self.T)
+        if recheck:
+            apply_off_ink_null(self.T)
         self.values, self.wraps = wf.trace_to_values(self.pan, self.T, self.width, (s["left"], s["right"]), s["type"],
                                                      s["backup"], s["wrap_side"], s["use_hatch"],
                                                      wrap_tol_div=self.trace_kw.get("wrap_tol_div"))
@@ -1392,7 +1441,7 @@ class AssistedSession:
         vv = np.asarray(color_curve_values(self)[1], float)
         if len(vv) != len(v0):
             return T
-        drop = np.isfinite(v0) & ~np.isfinite(vv)
+        drop = ~np.isfinite(vv)          # every row the LAS leaves empty, also rows already null in the values
         if not drop.any():
             return T
         nul = np.zeros(len(v0), bool)
@@ -1411,13 +1460,15 @@ class AssistedSession:
         if row_range:
             i0, i1 = np.searchsorted(rows, row_range[0]), np.searchsorted(rows, row_range[1])
         st = max(1, (i1 - i0) // max_points)
-        rr = rows[i0:i1:st]; xs = self.panel_to_sheet(rr, xp[i0:i1:st])
+        D = self._drawn_T(); nd = D.get("null")
+        xpd = np.where(np.asarray(nd, bool)[:len(xp)], np.nan, xp) if nd is not None and len(nd) >= len(xp) else xp
+        rr = rows[i0:i1:st]; xs = self.panel_to_sheet(rr, xpd[i0:i1:st])     # empty rows break the drawn line
         off = (self.T["off_left"] | self.T["off_right"])[i0:i1:st]; cf = self.T["conf"][i0:i1:st]
         out["trace"] = [[round(float(a), 1), round(float(b), 1), int(o), round(float(c), 2)] for a, b, o, c in zip(rr, xs, off, cf)]
         # the curve as drawn: the traced ink path, main and backup-scale pieces, broken at path
         # breaks and null rows (what the overlay draws; ``trace`` stays the per-row values)
         out["path"] = []
-        for ln in ct.ink_path_lines(self._drawn_T()):
+        for ln in ct.ink_path_lines(D):
             m = np.ones(len(ln["rows"]), bool)
             if row_range:
                 m = (ln["rows"] >= row_range[0]) & (ln["rows"] < row_range[1])

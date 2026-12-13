@@ -1939,6 +1939,7 @@ def _sk_path(S: np.ndarray, p, q, r_lo: int, r_hi: int, allowed=None, blocked=No
     if p == q:
         return [p]
     h, w = S.shape
+    r_lo, r_hi = max(int(r_lo), 0), min(int(r_hi), h - 1)   # scratch fix: row window must stay inside the panel
     prev = {p: None}
     dq = deque([p])
     while dq and len(prev) < cap:
@@ -2128,18 +2129,19 @@ def follow_ink(T: dict, ink: np.ndarray, px_per_ft: float | None = None, neighbo
         # seed from the preferred-style piece with the longest depth span, so a dotted
         # diagonal far from the DP (which often sits on the neighbouring solid) is still found
         if pref_ink.any():
-            nlab, plab = cv2.connectedComponents(pref_ink.astype(np.uint8), connectivity=8)
-            best_span, seed = -1, None
+            # one pass with component statistics (was: a full-panel scan per component, quadratic on dotted curves)
+            nlab, plab, stats, _cen = cv2.connectedComponentsWithStats(pref_ink.astype(np.uint8), connectivity=8)
+            best_span, seed, best_i = -1, None, None
             for i in range(1, nlab):
-                ys, xs = np.nonzero(plab == i)
-                if len(ys) < 2:
+                if int(stats[i, cv2.CC_STAT_AREA]) < 2:
                     continue
-                span = int(ys.max() - ys.min())
-                top = ys == ys.min()
-                cand = (int(ys.min()), float(np.median(xs[top])))
-                if span > best_span or (span == best_span and seed is not None and cand[0] < seed[0]):
+                ymin = int(stats[i, cv2.CC_STAT_TOP]); span = int(stats[i, cv2.CC_STAT_HEIGHT]) - 1
+                if span > best_span or (span == best_span and seed is not None and ymin < seed[0]):
                     best_span = span
-                    seed = cand
+                    seed = (ymin, 0.0); best_i = i
+            if best_i is not None:
+                sub = plab[seed[0]] == best_i
+                seed = (seed[0], float(np.median(np.flatnonzero(sub))))
             if seed is not None:
                 last_r, last_c, last_slope = seed[0], seed[1], 0.0
         max_hop = dash_gap + up + 1 if dash_gap else 0

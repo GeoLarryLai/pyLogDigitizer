@@ -27,3 +27,9 @@ example_data/pdf_vector/
 !src/pylogdigitizer/scan_segmenter/models/*.onnx
 
 progress.md
+
+# CodeGraph local index (per-device, do not sync)
+.codegraph/
+
+# per-well project files written by the app (runtime output)
+projects/

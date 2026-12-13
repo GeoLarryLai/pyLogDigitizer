@@ -20,6 +20,15 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--base", default="base", help="model to fine-tune (default: the bundled base model)")
     s.add_argument("--from-scratch", action="store_true", help="train a new model instead of fine-tuning")
     s.add_argument("--steps", type=int, default=None, help="training steps (default 300, or 3000 from scratch)")
+    s = sub.add_parser("project", help="project mode: run the staged pipeline for one well (<well>.pld)")
+    s.add_argument("pld", help="project file, e.g. W1.pld (created when missing)")
+    s.add_argument("--scan", action="append", default=[], help="add a scan to the project (repeatable)")
+    s.add_argument("--curves", help="JSON file with the confirmed curve map (list of curves)")
+    s.add_argument("--proposal", help="write the curve map proposed by the rules to this JSON file (edit it, then pass it with --curves)")
+    s.add_argument("--confirm", action="store_true", help="confirm the proposed curve map as it is")
+    s.add_argument("--stages", help="comma-separated stages to run, e.g. A,A2,B (default: all)")
+    s.add_argument("--redo", action="store_true", help="run finished items again")
+    s.add_argument("--status", action="store_true", help="only show the stage status")
     a = ap.parse_args(argv)
     if a.cmd == "info":
         if a.path.lower().endswith(".las"):
@@ -38,6 +47,22 @@ def main(argv: list[str] | None = None) -> int:
         from pylogdigitizer.seg_models.train import train_model
         say = lambda i, n, msg: print(msg, flush=True)
         print(json.dumps(train_model(a.project, a.name, base=a.base, from_scratch=a.from_scratch, steps=a.steps, progress=say), indent=1))
+    elif a.cmd == "project":
+        from pylogdigitizer.project import Project
+        with Project(a.pld) as P:
+            for sc in a.scan:
+                P.add_scan(sc)
+            if a.curves:
+                with open(a.curves, encoding="utf-8") as f:
+                    P.set_curve_map(json.load(f))
+            if a.confirm:
+                P.confirm_curve_map()
+            if not a.status:
+                P.run(a.stages.split(",") if a.stages else None, redo=a.redo)
+            if a.proposal:
+                with open(a.proposal, "w", encoding="utf-8") as f:
+                    json.dump(P.proposed_curve_map(), f, indent=1)
+            print(json.dumps(P.status(), indent=1))
     elif a.cmd == "backend":
         from pylogdigitizer.curve_tracing import backend
         print(backend())

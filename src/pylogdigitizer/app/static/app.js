@@ -2,21 +2,22 @@
 // Copyright (C) 2026 Larry Syu-Heng Lai
 // the scan is always world item 0; the highlight overlay is item 1 with the same size
 const BASE = () => viewer.world.getItemAt(0);
-// pyLogDigitizer app: five tabs (Open scan · Tracks and depth · Curves · Trace and fix · Check and save).
+// pyLogDigitizer app: seven tabs (Open / Project · Prepare · Tracks & depth · Curves & scales · Trace · Trace & fix · Check & save).
 // Viewer coordinates = sheet pixels. Every curve has its own working image and session on the server;
 // the selected curve's session answers the editor API (/core/api/sessions/..). Long tasks are app jobs
 // (/app/api/..) with n / N progress. Files are written only in Check and save.
 "use strict";
 const {$, api, runJob, toast, help} = Shell;
 const TAB10 = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf"];
-const STEPS = [{id: "open", title: "Open scan"}, {id: "tracks", title: "Tracks and depth"}, {id: "curves", title: "Curves"},
-  {id: "trace", title: "Trace and fix"}, {id: "save", title: "Check and save"}];
+const STEPS = [{id: "open", title: "Open / Project"}, {id: "prepare", title: "Prepare"}, {id: "tracks", title: "Tracks & depth"},
+  {id: "curves", title: "Curves & scales"}, {id: "trace", title: "Trace"}, {id: "fix", title: "Trace & fix"}, {id: "save", title: "Check & save"}];
+const SAVE_I = STEPS.length - 1;
 let CHK = null, CUR = null, CPOS = 0, STROKE = [], DRAG = null, PROG = null, NODE = null, HOVER = null, HW = [];
 let INFO = null, SID = null, ST = null, LAY = null, OV = null, HDR = null, viewer = null, mode = "pan", pts = [], STEP = "open";
 let LBL = [], LBLsel = new Set(), CURV = null, TR = null, GRID = null, HLITEM = null, NGITEM = null, USER_VIEW = false;
 let SG = null, SGSEL = null, SGDRAG = null, MODELS = null;   // 0.5.0: straighten guides (Open scan), segmenter models
-let CVIEW = "curves", HLN = null, LOGS = null, LOGSEL = null, SHOWIMG = true, LASSTEP = "0.5";   // Curves view, header lines, Check and save plot, typed LAS step (kept across re-renders)
-const GREY = () => ["tracks", "curves", "trace"].includes(STEP);              // working tabs show the scan in greyscale
+let CVIEW = "curves", HLN = null, LOGS = null, LOGSEL = null, LASSTEP = "0.5";   // Curves view, header lines, Check and save plot, typed LAS step (kept across re-renders)
+const GREY = () => ["tracks", "curves", "trace", "fix"].includes(STEP);              // working tabs show the scan in greyscale
 const LAYERS = {scan: true, hl: false, grid: true, traces: true, nogrid: false, anchors: false};
 const ANCHOR_LABEL = "curve anchors";   // working name for the high-confidence pieces that guide the trace
 const fmt = (v, d = 1) => v == null || !isFinite(v) ? "–" : (+v).toFixed(d);
@@ -33,6 +34,8 @@ const ocrLine = () => INFO.features.ocr.ok ? `<div class="hint">OCR: RapidOCR</d
 async function refresh(over = true) {
   ST = await api("GET", A("/state")); $("undoBtn").disabled = !ST.undo.length;
   $("undoBtn").title = ST.undo.length ? `Undo: ${ST.undo[ST.undo.length - 1]} (Z)` : "nothing to undo";
+  const rd = ST.redo || []; $("redoBtn").disabled = !rd.length; $("redoBtn").title = rd.length ? `Redo: ${rd[rd.length - 1]} (Y)` : "nothing to redo";
+  $("clearBtn").disabled = $("resetBtn").disabled = !(STEP === "fix" && ST.traced);
   $("doc").textContent = `${ST.well} · ${ST.scan_name || ST.scan.split("/").pop()} · ${ST.n_curves} curve(s)` + (ST.depth_top_base ? ` · ${fmt(ST.depth_top_base[0], 0)}–${fmt(ST.depth_top_base[1], 0)} ft` : "");
   if (over) { OV = await api("GET", E("/overlay")); TR = await api("GET", A("/traces")); draw(); }
 }
@@ -68,10 +71,10 @@ function applyLayers() {   // every layer state looks different: scan full, wash
   if ($("lyNgLab")) $("lyNgLab").hidden = !ST?.grid_removed_available;
   const base = viewer?.world.getItemAt(0), save = STEP === "save";
   if (NGITEM) NGITEM.setOpacity(LAYERS.nogrid && !save ? 1 : 0);
-  if (base) base.setOpacity(save ? (SHOWIMG ? 1 : 0) : LAYERS.nogrid ? 0 : !LAYERS.scan ? 0 : LAYERS.hl ? 0.3 : LAYERS.grid ? 0.8 : 1);
+  if (base) base.setOpacity(save ? 1 : LAYERS.nogrid ? 0 : !LAYERS.scan ? 0 : LAYERS.hl ? 0.3 : LAYERS.grid ? 0.8 : 1);
   if (HLITEM) HLITEM.setOpacity(LAYERS.hl && !save ? 1 : 0);
   const m = $("main"); for (const k of Object.keys(LAYERS)) m.classList.toggle("ly-" + k, !!LAYERS[k]);
-  const parts = [LAYERS.nogrid && "grid removed",
+  const parts = [LAYERS.nogrid && "grid removed + faint grid",
     !LAYERS.nogrid && LAYERS.scan && (LAYERS.hl ? "scan dimmed" : GREY() ? "scan in greyscale" : "scan in its own colours"),
     LAYERS.hl && "selected curve ink (dark)", LAYERS.grid && "tracks and grid (teal)", LAYERS.traces && "traced curves (colour)", LAYERS.anchors && ANCHOR_LABEL + " (yellow bands)"].filter(Boolean);
   $("lyState").textContent = parts.length ? parts.join(" + ") : "nothing shown";
@@ -120,10 +123,16 @@ function draw() {
       c.strokeStyle = cur ? "#2563eb" : TAB10[i % 10]; c.lineWidth = cur ? 3 : 2; c.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
       c.font = "bold 16px -apple-system,sans-serif"; c.fillStyle = c.strokeStyle; c.fillText(`Section ${i + 1}: ${fmt(d.top, 0)}–${fmt(d.base, 0)} ft`, a.x + 8, Math.max(a.y, 0) + 20); });
   }
-  if (STEP === "open" && SG?.nodes && !SG.applied) drawGuides(c, P);
+  if (STEP === "prepare" && SG?.nodes && !SG.applied) drawGuides(c, P);
   if (STEP === "save") { drawLogs(); return; }                           // Check and save: the scan as printed, logs on the right
   const hdrView = STEP === "curves" && CVIEW === "header";
   if (hdrView) { drawHeaderView(c, P, cv); return; }
+  if (LAYERS.nogrid && !LAYERS.grid && GRID?.available) {               // grid removed + faint grid
+    c.strokeStyle = "rgba(13,148,136,.22)"; c.lineWidth = 1;
+    for (const xs of Object.values(GRID.v)) for (const x of xs) { const a = P(x, Math.max(top, 0)), b = P(x, bot); c.beginPath(); c.moveTo(a.x, a.y); c.lineTo(b.x, b.y); c.stroke(); }
+    GRID.h.forEach(r => { if (!vis(r)) return; const a = P(GRID.tracks[0]?.left ?? 0, r), b = P(GRID.tracks[GRID.tracks.length - 1]?.right ?? ST.width, r);
+      c.beginPath(); c.moveTo(a.x, a.y); c.lineTo(b.x, b.y); c.stroke(); });
+  }
   if (LAYERS.grid) {                                                     // grid / tracks layer (teal)
     if (GRID?.available) {
       c.strokeStyle = "rgba(13,148,136,.5)"; c.lineWidth = 1;
@@ -157,7 +166,8 @@ function draw() {
       c.strokeStyle = t.color; c.globalAlpha = act ? 1 : (hl ? 0.18 : 0.95); c.lineWidth = lw; drawLines(c, P, t, vis); }
     c.globalAlpha = 1;
   }
-  if (STEP === "trace" && OV) drawFix(c, P, vis, cv);
+  if ((STEP === "fix" || STEP === "trace") && OV) drawFix(c, P, vis, cv);
+  drawStrip(top, bot);
   drawCircle(c, P);
   c.strokeStyle = "#2563eb"; c.lineWidth = 2; for (const q of pts) { const p = P(q[1], q[0]); c.strokeRect(p.x - 5, p.y - 5, 10, 10); }
 }
@@ -238,60 +248,58 @@ function drawCircle(c, P) {
   c.strokeStyle = "rgba(217,119,6,.9)"; c.lineWidth = 2; c.setLineDash([5, 4]); c.beginPath(); c.arc(a.x, a.y, Math.abs(b.x - a.x), 0, 2 * Math.PI); c.stroke(); c.setLineDash([]);
 }
 const CAND_COL = ["#d62728", "#2563eb", "#16a34a", "#9333ea"];
-function drawFix(c, P, vis, cv) {         // the selected curve while fixing: off-scale orange, uncertain yellow, pins, guides, spots
-  const dis = CHK?.disagree || [], inDis = r => dis.some(([a, b]) => r >= a && r <= b);
+function drawFix(c, P, vis, cv) {         // the selected curve while fixing: coloured by source, old curve dotted, fixes, spots
+  const fix = STEP === "fix";
   for (const cd of (OV.candidates || [])) { if (cd.picked) continue;
     c.strokeStyle = CAND_COL[cd.index % CAND_COL.length]; c.globalAlpha = 0.7; c.lineWidth = 2; c.setLineDash([7, 5]); poly(c, P, cd.trace, vis); c.setLineDash([]); c.globalAlpha = 1; }
+  if (!fix) return;
+  const band = (a, b, col) => { const p0 = P(0, a), p1 = P(0, b); c.fillStyle = col; c.fillRect(0, p0.y, cv.width, p1.y - p0.y); return p0; };
+  c.font = "12px sans-serif";
+  for (const [a, b] of OV.print_blocks || []) { const p0 = band(a, b, "rgba(100,116,139,.22)"); c.fillStyle = "#475569"; c.fillText("printed text / header", 8, p0.y + 14); }
+  if (SPOT >= 0 && SPOTS[SPOT]) { const q = SPOTS[SPOT], p0 = band(q.row0 - 20, q.row1 + 20, "rgba(250,204,21,.18)"); c.fillStyle = "#a16207"; c.fillText(`QC spot ${SPOT + 1}: ${q.why}`, 8, p0.y + 14); }
+  for (const m of FX?.marks || []) { const sel = SEL?.type === "mark" && SEL.i === m.i, v = m.kind === "no_curve";
+    const p0 = band(m.row0, m.row1, v ? "rgba(100,116,139,.25)" : "rgba(147,51,234,.13)");
+    if (sel) { const p1 = P(0, m.row1); c.strokeStyle = "#2563eb"; c.lineWidth = 3; c.strokeRect(2, p0.y, cv.width - 4, p1.y - p0.y); }
+    c.fillStyle = "#334155"; c.fillText(v ? "void (no curve)" : `wrapped past the ${m.kind.replace("wrapped_", "")} edge`, 8, p0.y + 14); }
+  if (MARK) band(Math.min(MARK.a, MARK.b), Math.max(MARK.a, MARK.b), "rgba(234,179,8,.22)");
+  const g = GHOST[CURV?.active];
+  if (g) { c.save(); c.setLineDash([2, 4]); c.strokeStyle = "rgba(51,65,85,.95)"; c.lineWidth = 1.6; poly(c, P, g, vis); c.restore(); }
   let prev = null; const col = active()?.color || "#d62728";
   const live = mode === "guide" && STROKE.length > 1 ? oneValuePerRow(STROKE) : null, lo = live?.[0][0], hi = live?.[live.length - 1][0];
-  const usePath = !!(OV.path && OV.path.length);       // draw the traced ink path; row values only mark uncertain / off-scale rows
-  for (const [r, x, o] of OV.trace) { if (!vis(r) || !Number.isFinite(x)) { prev = null; continue; } const p = P(x, r);
-    if (live && r >= lo && r <= hi) { prev = null; continue; }
-    if (prev) { if (inDis(r)) { c.strokeStyle = "rgba(250,204,21,.55)"; c.lineWidth = 9; c.beginPath(); c.moveTo(prev.x, prev.y); c.lineTo(p.x, p.y); c.stroke(); }
-      if (!usePath || o) { c.lineWidth = 3; c.strokeStyle = o ? "rgba(255,140,0,.95)" : col; c.beginPath(); c.moveTo(prev.x, prev.y); c.lineTo(p.x, p.y); c.stroke(); } }
+  c.lineWidth = 3;
+  for (const [r, x, o] of OV.trace) { if (!vis(r) || !Number.isFinite(x) || (live && r >= lo && r <= hi)) { prev = null; continue; } const p = P(x, r);
+    if (prev) { c.strokeStyle = SRC[rowClass(r, o)][1] || col; c.beginPath(); c.moveTo(prev.x, prev.y); c.lineTo(p.x, p.y); c.stroke(); }
     prev = p; }
-  if (usePath) { c.lineWidth = 3; c.strokeStyle = col; drawLines(c, P, OV, r => vis(r) && !(live && r >= lo && r <= hi)); }
-  c.strokeStyle = "rgba(37,99,235,.85)"; c.lineWidth = 5; c.lineCap = "round";
-  for (const st of (OV.strokes || [])) { c.beginPath(); st.forEach(([r, x], i) => { const p = P(x, r); i ? c.lineTo(p.x, p.y) : c.moveTo(p.x, p.y); }); c.stroke(); }
-  if (live) { c.strokeStyle = col; c.lineWidth = 3; c.beginPath(); live.forEach(([r, x], i) => { const p = P(x, r); i ? c.lineTo(p.x, p.y) : c.moveTo(p.x, p.y); }); c.stroke(); }
-  c.lineCap = "butt";
+  if (live) { c.strokeStyle = "#2563eb"; c.lineWidth = 3; c.beginPath(); live.forEach(([r, x], i) => { const p = P(x, r); i ? c.lineTo(p.x, p.y) : c.moveTo(p.x, p.y); }); c.stroke(); }
   if (CUR) { const sp = CUR, cols = ["#2563eb", "#f97316", "#16a34a"];
-    const a = P(0, sp.row0), b = P(0, sp.row1); c.fillStyle = "rgba(250,204,21,.12)"; c.fillRect(0, a.y, cv.width, b.y - a.y);
+    band(sp.row0, sp.row1, "rgba(250,204,21,.12)");
     sp.choices.forEach((ch, i) => { const p = P(ch.x, sp.row); c.strokeStyle = cols[i % 3]; c.lineWidth = 4; c.beginPath(); c.arc(p.x, p.y, 16, 0, 7); c.stroke();
       c.font = "bold 15px -apple-system,sans-serif"; c.fillStyle = cols[i % 3]; c.fillText(String(i + 1), p.x - 4, p.y - 22); }); }
-  c.fillStyle = "rgba(255,140,0,.15)"; for (const [a, b] of OV.backup_intervals || []) { const p0 = P(0, a), p1 = P(0, b); c.fillRect(0, p0.y, cv.width, p1.y - p0.y); }
-  c.fillStyle = "rgba(100,116,139,.16)"; for (const [a, b] of OV.hidden_intervals || []) { const p0 = P(0, a), p1 = P(0, b); c.fillRect(0, p0.y, cv.width, p1.y - p0.y); }
-  // present bands (green) and printed-text / header blocks (grey): gaps are not traced
-  c.font = "12px sans-serif";
-  for (const [a, b] of OV.print_blocks || []) {
-    const p0 = P(0, a), p1 = P(0, b);
-    c.fillStyle = "rgba(100,116,139,.22)"; c.fillRect(0, p0.y, cv.width, p1.y - p0.y);
-    c.fillStyle = "#475569"; c.fillText("printed text / header", 8, p0.y + 14);
-  }
-  const bands = (BAND && BAND.ivs) ? BAND.ivs : (OV.present_intervals || []);
-  bands.forEach((iv, i) => {
-    const p0 = P(0, iv[0]), p1 = P(0, iv[1]);
-    c.fillStyle = "rgba(22,163,74,.12)"; c.fillRect(0, p0.y, cv.width, p1.y - p0.y);
-    c.strokeStyle = "rgba(22,163,74,.85)"; c.lineWidth = 3;
-    c.beginPath(); c.moveTo(0, p0.y); c.lineTo(cv.width, p0.y); c.stroke();
-    c.beginPath(); c.moveTo(0, p1.y); c.lineTo(cv.width, p1.y); c.stroke();
-    // drag handles
-    const hx = cv.width - 18;
-    [["#16a34a", p0.y], ["#16a34a", p1.y]].forEach(([col, y]) => {
-      c.fillStyle = col; c.strokeStyle = "#fff"; c.lineWidth = 2;
-      c.beginPath(); c.rect(hx - 8, y - 5, 16, 10); c.fill(); c.stroke();
-    });
-    c.fillStyle = "#166534"; c.fillText("curve", 8, (p0.y + p1.y) / 2);
-  });
-  const MK = {wrapped_right: ["rgba(37,99,235,.14)", "wrapped past right edge"], wrapped_left: ["rgba(124,58,237,.14)", "wrapped past left edge"], no_curve: ["rgba(100,116,139,.25)", "no curve here"]};
-  c.font = "12px sans-serif";
-  for (const [a, b, k] of OV.marks || []) { const p0 = P(0, a), p1 = P(0, b), [col, lab] = MK[k] || MK.no_curve;
-    c.fillStyle = col; c.fillRect(0, p0.y, cv.width, p1.y - p0.y); c.fillStyle = "#334155"; c.fillText(lab, 8, p0.y + 14); }
-  if (MARK) { const p0 = P(0, Math.min(MARK.a, MARK.b)), p1 = P(0, Math.max(MARK.a, MARK.b)); c.fillStyle = "rgba(234,179,8,.22)"; c.fillRect(0, p0.y, cv.width, p1.y - p0.y); }
-  OV.anchors.forEach((a, i) => { const p = DRAG && DRAG.i === i ? P(DRAG.x, DRAG.row) : P(a[1], a[0]); c.fillStyle = "#16a34a"; c.beginPath(); c.arc(p.x, p.y, 7, 0, 7); c.fill();
-    c.strokeStyle = "#fff"; c.lineWidth = 2; c.stroke(); });
-  c.strokeStyle = "#e377c2"; c.lineWidth = 2.5; for (const a of OV.excluded || []) { const p = P(a[1], a[0]);
-    c.beginPath(); c.moveTo(p.x - 6, p.y - 6); c.lineTo(p.x + 6, p.y + 6); c.moveTo(p.x + 6, p.y - 6); c.lineTo(p.x - 6, p.y + 6); c.stroke(); }
+  for (const s of FX?.strokes || []) if (SEL?.type === "stroke" && SEL.i === s.i) { const p0 = P(0, s.row0), p1 = P(0, s.row1); c.strokeStyle = "#2563eb"; c.lineWidth = 2; c.setLineDash([6, 4]); c.strokeRect(2, p0.y, cv.width - 4, p1.y - p0.y); c.setLineDash([]); }
+  OV.anchors.forEach((a, i) => { const p = DRAG && DRAG.i === i ? P(DRAG.x, DRAG.row) : P(a[1], a[0]), sel = SEL?.type === "anchor" && SEL.i === i;
+    c.fillStyle = "#16a34a"; c.beginPath(); c.arc(p.x, p.y, sel ? 9 : 7, 0, 7); c.fill(); c.strokeStyle = sel ? "#2563eb" : "#fff"; c.lineWidth = sel ? 3 : 2; c.stroke(); });
+}
+function stripRows() { const t = OV?.trace || []; return t.length ? [t[0][0], t[t.length - 1][0]] : null; }
+function drawStrip(top, bot) {             // overview strip: the whole curve, QC spots and the view box; click to jump
+  const cv = $("strip"); if (!cv) return; const rr = stripRows(), on = STEP === "fix" && !!rr && rr[1] > rr[0];
+  cv.hidden = !on; if (!on) return;
+  cv.width = cv.clientWidth; cv.height = cv.clientHeight; const c = cv.getContext("2d"); c.clearRect(0, 0, cv.width, cv.height);
+  const xs = OV.trace.map(q => q[1]).filter(Number.isFinite); if (!xs.length) return;
+  let x0 = Math.min(...xs), x1 = Math.max(...xs); if (x1 === x0) x1 = x0 + 1;
+  const Y = r => (r - rr[0]) / (rr[1] - rr[0]) * cv.height, X = x => 4 + (x - x0) / (x1 - x0) * (cv.width - 8);
+  c.fillStyle = "rgba(220,38,38,.35)"; SPOTS.forEach(q => c.fillRect(0, Y(q.row0), cv.width, Math.max(2, Y(q.row1) - Y(q.row0))));
+  c.fillStyle = "rgba(100,116,139,.35)"; (FX?.marks || []).forEach(m => c.fillRect(0, Y(m.row0), cv.width, Math.max(2, Y(m.row1) - Y(m.row0))));
+  c.strokeStyle = active()?.color || "#d62728"; c.lineWidth = 1; c.beginPath(); let pen = false;
+  for (const [r, x] of OV.trace) { if (!Number.isFinite(x)) { pen = false; continue; } pen ? c.lineTo(X(x), Y(r)) : c.moveTo(X(x), Y(r)); pen = true; }
+  c.stroke();
+  c.fillStyle = "#16a34a"; (FX?.anchors || []).forEach(a => c.fillRect(cv.width - 6, Y(a.row) - 1, 6, 3));
+  c.strokeStyle = "#2563eb"; c.lineWidth = 2; c.strokeRect(1, Y(top), cv.width - 2, Math.max(4, Y(bot) - Y(top)));
+}
+function stripJump(ev) {
+  const cv = $("strip"), rr = stripRows(); if (!rr || !viewer) return;
+  const row = rr[0] + ev.offsetY / cv.clientHeight * (rr[1] - rr[0]);
+  const vp = BASE().imageToViewportCoordinates(new OpenSeadragon.Point(0, row)); USER_VIEW = true;
+  viewer.viewport.panTo(new OpenSeadragon.Point(viewer.viewport.getCenter().x, vp.y));
 }
 window.addEventListener("resize", draw);
 
@@ -316,12 +324,9 @@ async function onClick(ev) {
       if (oe.shiftKey) await sgEdit({op: "add_row", x, y: row}); else if (oe.altKey) await sgEdit({op: "add_col", x, y: row});
       else { const n = sgNear(ev); SGSEL = n ? {i: n.i, j: n.j} : null; renderSG(); draw(); } return; }
     if (mode === "circle") { await fixCall("/fix/circle", {row, x, radius: +($("circR")?.value || 60), through: ev.originalEvent?.shiftKey || false}); return; }
-    if (mode === "fix") { if (Date.now() - (DRAG?.t || 0) < 300) return; await fixCall("/fix/pin", {row, x}); return; }
-    if (mode === "exclude") { await api("POST", E("/exclude"), {row, x}); }
-    else if (mode === "seed") { await api("POST", E("/trace"), {seed: [row, x]}); setMode("fix"); }
-    else if (mode === "wrap") { pts.push([row, x]); draw(); if (pts.length < 2) return;
-      const [a, b] = pts; pts = []; await api("POST", E("/backup_interval"), {rows: [a[0], b[0]]}); }
-    else if (mode === "box") { pts.push([row, x]); draw(); if (pts.length < 2) return; const [a, b] = pts; pts = []; setMode("pan");
+    if (mode === "fix") { if (Date.now() - (DRAG?.t || 0) < 300) return; await fixCall("/fix/pin", {row, x, effect_ft: NEXTFIX.effect_ft, method: NEXTFIX.method}); return; }
+    if (mode === "del") { const f = fixAt(ev, row); if (f) await delFix(f); else toast("no fix here: click a green dot, a drawn stretch or a marked band"); return; }
+    if (mode === "box") { pts.push([row, x]); draw(); if (pts.length < 2) return; const [a, b] = pts; pts = []; setMode("pan");
       await runJob(A("/section"), {box: [a[1], b[1]], rows: [Math.min(a[0], b[0]), Math.max(a[0], b[0])]}, "section from box"); await refresh(); render(false); return; }
     else if (mode === "dsec") { const d = (ST.depth_sections || []).find(d => row >= d.row0 && row <= d.row1);
       if (d) await chooseSection(d.index); return; }
@@ -330,13 +335,22 @@ async function onClick(ev) {
       PAL.palette[name.trim()] = r.rgb; await api("POST", A("/color"), {palette: PAL.palette}); renderPalette(); return; }
     else if (mode === "label") { const v = prompt(`Depth (ft) of the label at row ${row.toFixed(0)}?`);
       if (v === null || v === "" || !isFinite(+v)) return; LBL.push({row, ocr: null, value: +v, added: true}); LBL.sort((a, b) => a.row - b.row); dirty(true); renderLabels(); draw(); return; }
-    await refresh(); if (STEP === "trace") renderAnchors();
+    await refresh();
   } catch (e) { console.warn(e); }
 }
 const imgPt = ev => BASE().viewerElementToImageCoordinates(ev.position);
 function pinNear(ev) { const ip = imgPt(ev), z = BASE().viewportToImageZoom(viewer.viewport.getZoom(true)), tol = 12 / z;
   return (OV?.anchors || []).findIndex(a => Math.hypot(a[1] - ip.x, a[0] - ip.y) < tol); }
-const MARKMODE = {mright: "wrapped_right", mleft: "wrapped_left", mnone: "no_curve"};
+const MARKMODE = {wrap1: "wrap", void: "no_curve"};
+function fixAt(ev, row) {                  // the fix under a click: anchor dot, drawn stretch, then wrap / void band
+  const i = pinNear(ev); if (i >= 0) return {type: "anchor", i};
+  const st = (FX?.strokes || []).find(q => row >= q.row0 - 5 && row <= q.row1 + 5); if (st) return {type: "stroke", i: st.i};
+  const m = (FX?.marks || []).find(q => row >= q.row0 && row <= q.row1); return m ? {type: "mark", i: m.i} : null;
+}
+function wrapSide(x) {                     // the track edge the drag started nearer to (else the curve's wrap side)
+  const t = (GRID?.tracks || []).find(t => t.name === active()?.track);
+  return t ? (x > (t.left + t.right) / 2 ? "right" : "left") : (active()?.wrap_side || "right");
+}
 let MARK = null;                     // depth range being dragged in a mark mode {a, b} (sheet rows)
 let BAND = null;                     // {ivs, i, end} while dragging a present-band handle
 function bandHandleNear(ev) {
@@ -350,7 +364,7 @@ function onPress(ev) {
   if (mode === "band") { const h = bandHandleNear(ev); const ip = imgPt(ev);
     if (h) { BAND = {ivs: (OV.present_intervals || []).map(iv => iv.slice()), i: h.i, end: h.end}; viewer.setMouseNavEnabled(false); ev.preventDefaultAction = true; return; }
     ev.preventDefaultAction = true; return; }
-  if (MARKMODE[mode]) { const ip = imgPt(ev); MARK = {a: ip.y, b: ip.y}; ev.preventDefaultAction = true; return; }
+  if (MARKMODE[mode]) { const ip = imgPt(ev); MARK = {a: ip.y, b: ip.y, x: ip.x}; ev.preventDefaultAction = true; return; }
   if (mode === "sgnode") { const n = sgNear(ev); if (n) { const ip = imgPt(ev); SGDRAG = {i: n.i, j: n.j, x: ip.x, y: ip.y, moved: false}; SGSEL = {i: n.i, j: n.j}; viewer.setMouseNavEnabled(false); ev.preventDefaultAction = true; } return; }
   if (mode === "guide") { const ip = imgPt(ev); STROKE = [[ip.y, ip.x]]; ev.preventDefaultAction = true; return; }
   if (mode === "node") { const ip = imgPt(ev); NODE = {row: ip.y, x: ip.x}; viewer.setMouseNavEnabled(false); ev.preventDefaultAction = true; return; }
@@ -366,7 +380,7 @@ function onDrag(ev) {
   if (DRAG) { const ip = imgPt(ev); DRAG.row = ip.y; DRAG.x = ip.x; DRAG.moved = true; ev.preventDefaultAction = true; drawSoon(); }
 }
 async function presentCall(path, body, label) {
-  await runJob(A(path), body || {}, label || "update bands"); await refresh(); if (STEP === "trace") { loadChecks(); renderAnchors(); } draw();
+  await runJob(A(path), body || {}, label || "update bands"); await refresh(); if (STEP === "fix") { loadChecks(); loadFX(); } draw();
 }
 async function onRelease() {
   if (mode === "band" && BAND && BAND.ivs) { const ivs = BAND.ivs; BAND = null; viewer.setMouseNavEnabled(true);
@@ -374,9 +388,8 @@ async function onRelease() {
   if (MARKMODE[mode] && MARK) { const m = MARK; MARK = null;
     if (Math.abs(m.b - m.a) > 2) {
       try {
-        if (mode === "mnone" && (OV?.present_intervals || []).length) {
-          await presentCall("/present/gap", {rows: [m.a, m.b]}, "mark no-curve gap"); toast("no curve here: retraced the remaining bands");
-        } else { await fixCall("/fix/mark", {rows: [m.a, m.b], kind: MARKMODE[mode]}); toast("marked: " + MARKMODE[mode].replace("_", " ")); }
+        const kind = MARKMODE[mode] === "wrap" ? "wrapped_" + wrapSide(m.x) : MARKMODE[mode];
+        await fixCall("/fix/mark", {rows: [m.a, m.b], kind}); toast(kind === "no_curve" ? "void: no curve here" : "wrap mark: past the " + kind.replace("wrapped_", "") + " edge");
       } catch (e) { draw(); }
     } else draw(); return; }
   if (mode === "sgnode" && SGDRAG) { const d = SGDRAG; viewer.setMouseNavEnabled(true);
@@ -384,14 +397,14 @@ async function onRelease() {
   if (mode === "node" && NODE) { const n = NODE; NODE = null; viewer.setMouseNavEnabled(true);
     try { await fixCall("/fix/node", {row: n.row, x: n.x, radius: +($("circR")?.value || 60)}); } catch (e) { draw(); } return; }
   if (mode === "guide" && STROKE.length) { const st = STROKE; STROKE = [];
-    if (st.length > 2) { try { await fixCall("/fix/stroke", {points: st}); } catch (e) { draw(); } } else draw(); return; }
-  if (DRAG) { const d = DRAG; viewer.setMouseNavEnabled(true); DRAG = {t: Date.now()}; if (d.moved) await fixCall("/fix/move", {index: d.i, row: d.row, x: d.x}); else { DRAG = null; } }
+    if (st.length > 2) { try { await fixCall("/fix/stroke", {points: st, spacing_ft: NEXTFIX.spacing_ft}); } catch (e) { draw(); } } else draw(); return; }
+  if (DRAG) { const d = DRAG; viewer.setMouseNavEnabled(true); DRAG = {t: Date.now()}; if (d.moved) await fixCall("/fix/move", {index: d.i, row: d.row, x: d.x}); else select({type: "anchor", i: d.i}); }
 }
 async function fixCall(path, body) {
   const r = await api("POST", A(path), body); PROG = r.progress; await refresh(); CHK = null; await loadChecks();
-  if (STEP === "trace") { renderAnchors(); renderProgress(r); renderCands(); } return r;
+  if (STEP === "fix") { renderProgress(r); await loadFX(); loadSpots(); loadProject().then(renderPj).catch(() => {}); } return r;
 }
-async function loadChecks() { if (!SID || !ST?.traced) return; CHK = await api("GET", A("/checks")); if (STEP === "trace") { renderAnchors(); showSpot(false); } draw(); }
+async function loadChecks() { if (!SID || !ST?.traced) return; CHK = await api("GET", A("/checks")); if (STEP === "fix") showSpot(false); draw(); }
 function renderProgress(r) {
   const el = $("prog7"); if (!el || !PROG) return; const rec = PROG.recent || [], mx = Math.max(PROG.small_ft * 4 || 20, ...rec);
   el.innerHTML = `<div class="meter">${rec.map(v => `<i style="height:${Math.max(2, 34 * v / mx)}px;background:${v <= PROG.small_ft ? "#16a34a" : "#2563eb"}" title="${v} ft changed"></i>`).join("")}</div>
@@ -402,15 +415,23 @@ function setMode(m) { mode = m; pts = []; document.querySelectorAll("button.tool
 document.addEventListener("keydown", e => {
   if (["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
   const k = e.key.toLowerCase(), b = document.querySelector(`button.tool[data-key="${k}"]`);
-  if (k === "n" && STEP === "trace") { nextUncertain(); return; }
-  if (STEP === "trace" && CUR && /^[1-3]$/.test(k)) { const ch = CUR.choices[+k - 1]; if (ch) answer(ch.id); return; }
-  if (STEP === "trace" && CUR && k === "k") { answer("skip"); return; }
-  if (k === "escape") setMode("pan"); else if (k === "z" && !e.metaKey && !e.ctrlKey) undo(); else if (b && !b.disabled) b.click();
+  if (k === "n" && STEP === "fix") { nextSpot(); return; }
+  if (k === "d" && STEP === "fix") { if (SEL) delFix(SEL); else setMode(mode === "del" ? "pan" : "del"); return; }
+  if (STEP === "fix" && CUR && /^[1-3]$/.test(k)) { const ch = CUR.choices[+k - 1]; if (ch) answer(ch.id); return; }
+  if (STEP === "fix" && CUR && k === "k") { answer("skip"); return; }
+  if (k === "escape") { setMode("pan"); SEL = null; if (STEP === "fix") { renderSel(); renderFixList(); } }
+  else if (k === "z" && !e.metaKey && !e.ctrlKey) undo(); else if (k === "y" && !e.metaKey && !e.ctrlKey) redo(); else if (b && !b.disabled) b.click();
   else if ((k === "delete" || k === "backspace") && STEP === "tracks") delLabels();
 });
-async function undo() { if (!SID || !ST?.undo.length) return; const r = await api("POST", A("/undo")); toast("undone: " + r.undone);
-  await loadCurves(); if (STEP === "tracks") await loadLabels(); await refresh(); loadHighlight(); render(false); }
-$("undoBtn").onclick = undo;
+async function undo() { if (!SID || !ST?.undo.length) return; const r = await api("POST", A("/undo")); toast("undone: " + r.undone); await afterUndo(); }
+async function redo() { if (!SID || !(ST?.redo || []).length) return; const r = await api("POST", A("/redo")); toast("redone: " + r.redone); await afterUndo(); }
+async function afterUndo() { SEL = null; await loadCurves(); if (STEP === "tracks") await loadLabels(); await refresh(); loadHighlight();
+  if (STEP === "fix") { await loadFX(); loadSpots(); loadProject().then(renderPj).catch(() => {}); renderSel(); } else render(false); }
+async function clearFixes() { if (!SID || STEP !== "fix") return; if (!confirm("Remove every fix of this curve? (Undo brings them back.)")) return; await fixCall("/fix/clear_all", {}); toast("fixes cleared (Z undoes)"); }
+async function resetTrace() { if (!SID || STEP !== "fix") return; if (!confirm("Reset to a fresh trace of this curve? Its fixes are removed (Undo brings them back).")) return;
+  await runJob(A("/trace/reset"), {}, "reset trace"); await refresh(); GHOST[CURV.active] = OV.trace.map(q => [q[0], q[1]]); CHK = null; loadChecks(); await loadFX(); loadSpots(); }
+$("undoBtn").onclick = undo; $("redoBtn").onclick = redo; $("clearBtn").onclick = clearFixes; $("resetBtn").onclick = resetTrace;
+$("strip").onclick = stripJump;
 const dirty = on => $("dirty").innerHTML = on ? '<span class="warnc">● unapplied changes - press the blue button to apply</span>' : "";
 const tool = (m, key, label, dis) => `<button class="tool" data-mode="${m}" data-key="${key}" ${dis || ""}>${label} <span class="kbd">${key.toUpperCase()}</span></button>`;
 function bindTools() { document.querySelectorAll("button.tool").forEach(b => b.onclick = () => setMode(mode === b.dataset.mode ? "pan" : b.dataset.mode)); }
@@ -440,7 +461,9 @@ function fig(html, small) { $("fig").classList.remove("sg", "sgstage"); $("fig")
 // ------------------------------------------------------------------ tabs
 const R = {};
 async function render(refit = true) { const st = STEPS.findIndex(s => s.id === STEP); setMode("pan"); dirty(false); fig("");
-  if (STEP !== "open" && (SGSTAGE || window._stageOpen)) await closeStageView();
+  if (STEP !== "prepare" && (SGSTAGE || window._stageOpen)) await closeStageView();
+  if (STEP !== "fix") { $("fixPanel").hidden = true; $("fixPanel").innerHTML = ""; SEL = null; } $("strip").hidden = STEP !== "fix"; $("main").classList.toggle("fixing", STEP === "fix");
+  $("clearBtn").disabled = $("resetBtn").disabled = !(STEP === "fix" && ST?.traced);
   $("stepTitle").textContent = `${st + 1} · ${STEPS[st].title}`; $("mainBtn").disabled = false;
   document.body.dataset.step = $("main").dataset.step = STEP; $("tabBadge").textContent = `${st + 1} · ${STEPS[st].title}`;
   const save = STEP === "save" && !!SID;                   // Check and save: scan left, logs right
@@ -453,10 +476,10 @@ const main = (label, fn) => { $("mainBtn").textContent = label; $("mainBtn").onc
 const VEC = () => ST?.input?.used === "vector";
 const VNOTE = "vector file: tracing not needed";
 function applyInputMode() {           // vector files: the tracing steps do not apply, so they are hidden (not greyed out)
-  for (const s of STEPS) if (["tracks", "curves", "trace"].includes(s.id)) { s.hidden = VEC(); if (s.hidden) s.note = VNOTE; }
-  if (VEC()) { for (const i of [0, 1, 2, 3]) Shell.complete(i, false); } else Shell.reset(1);
+  for (const s of STEPS) if (["prepare", "tracks", "curves", "trace", "fix"].includes(s.id)) { s.hidden = VEC(); if (s.hidden) s.note = VNOTE; }
+  if (VEC()) { for (let i = 0; i < SAVE_I; i++) Shell.complete(i, false); } else Shell.reset(1);
 }
-const next = () => { if (VEC() && STEP === "open") { applyInputMode(); Shell.go(4); return; } Shell.complete(Shell.cur); };
+const next = () => { if (VEC() && STEP === "open") { applyInputMode(); Shell.go(SAVE_I); return; } Shell.complete(Shell.cur); };
 const on = (id, fn) => { const b = $(id); if (b) b.onclick = async () => { try { await fn(); } catch (e) { console.warn(e); } }; };
 async function upload(file) {
   const r = await fetch("/app/api/upload", {method: "POST", headers: {"X-Filename": encodeURIComponent(file.name)}, body: file});
@@ -465,7 +488,8 @@ async function upload(file) {
 async function afterLoad(sid) {
   SID = sid; ST = null; Shell.reset(0); await refresh(false); await loadCurves();
   LAY = await api("GET", A("/layout")); GRID = await api("GET", A("/grid_lines")); await loadLabels(); await openViewer(); await refresh();
-  const errs = Object.entries(ST.errors || {}).filter(([k]) => !["depth_section", "color"].includes(k)); if (errs.length) toast(errs.map(([k, v]) => `${k}: ${v}`).join("\n"), true);
+  GHOST = {}; FX = null; SPOTS = []; SPOT = -1; await loadProject().catch(() => {});
+  const errs = Object.entries(ST.errors || {}).filter(([k]) => !["depth_section", "color"].includes(k)); const bad = errs.filter(([k]) => !k.endsWith("_note")), notes = errs.filter(([k]) => k.endsWith("_note")); if (bad.length) toast(bad.map(([k, v]) => `${k}: ${v}`).join("\n"), true); else if (notes.length) toast(notes.map(([k, v]) => v).join("\n"));
 }
 
 // Straighten (optional, 0.5.0) ---------------------------------------
@@ -716,7 +740,7 @@ function renderSG() {
 }
 
 R.open = () => {
-  $("stepLead").textContent = "Choose a scan and, if you have one, a reference LAS. The app then finds tracks, depth lines and curves. On a crooked sheet you can straighten it here: find the grid, straighten the sheet, and even the depth-line spacing. After that, the stage views show each of those steps.";
+  $("stepLead").textContent = "Choose a scan and, if you have one, a reference LAS. The app then finds tracks, depth lines and curves. Fixes are remembered per well in a project file, so opening the scan again brings them back.";
   const f = INFO.features, multi = ST && (ST.depth_sections || []).length > 1, sk = ST?.skew || [];
   $("stepBody").innerHTML = `<h3>Scan</h3><div class="row"><select id="cat" style="width:100%">${INFO.catalog.map((c, i) => `<option value="${i}">${esc(c.well)} · ${esc(c.scan.split("/").pop())}${c.las ? " · with LAS" : ""}</option>`).join("")}</select></div>
     <div class="row"><label class="filebtn">or choose a file… <input type="file" id="filePick" accept=".tif,.tiff,.png,.jpg,.jpeg,.pdf"></label><span class="note" id="fileName"></span></div>
@@ -736,12 +760,9 @@ R.open = () => {
       ${(ST.multi_notes || []).length ? `<div class="note">${ST.multi_notes.map(esc).join("<br>")}</div>` : ""}
       ${ST.mixed ? `<div class="note">Header from the PDF text: ${(ST.mixed.applied || []).map(esc).join("<br>") || "no matching track"}</div>` : ""}
       ${multi ? `<h3>Depth section</h3><div class="note">This sheet holds more than one log section. Pick one (or click its band on the scan).</div>
-        ${ST.depth_sections.map((d, i) => `<div class="row"><button id="dsec${d.index}" style="width:100%" ${ST.depth_section === d.index ? 'class="primary"' : ""}>Section ${i + 1}: ${fmt(d.top, 0)}–${fmt(d.base, 0)} ft · ${fmt(d.px_per_ft, 2)} px/ft</button></div>`).join("")}` : ""}
-      <div id="sgBox"></div>
-      <details class="more"><summary>Or rotate the whole sheet</summary>
-        <div class="note">A first automatic deskew is already applied (${sk.length ? `${fmt(Math.min(...sk), 2)}° to ${fmt(Math.max(...sk), 2)}°` : "no blocks"}). If the grid still leans a little, turn it here. For a sheared or bent sheet, use Straighten above.</div>
-        <div class="row"><label>rotate</label><input type="number" id="rot" step="0.1" min="-10" max="10" value="${ST.rotate || 0}" style="width:6em"> °<button id="rotApply">Apply</button></div>
-      </details>` : ""}
+        ${ST.depth_sections.map((d, i) => `<div class="row"><button id="dsec${d.index}" style="width:100%" ${ST.depth_section === d.index ? 'class="primary"' : ""}>Section ${i + 1}: ${fmt(d.top, 0)}–${fmt(d.base, 0)} ft · ${fmt(d.px_per_ft, 2)} px/ft${(PROJ?.reviewed || []).includes(d.index) ? " ✓" : ""}</button></div>`).join("")}` : ""}
+      ${multi ? `<div class="note">Sections reviewed: ${(PROJ?.reviewed || []).length} / ${ST.depth_sections.length} (${Math.round(100 * (PROJ?.reviewed || []).length / ST.depth_sections.length)}%)</div>` : ""}
+      ${PROJ ? `<div class="note">Project file: <code>${esc(PROJ.path)}</code>${PROJ.exists ? "" : " (made by the first fix)"}</div>` : ""}` : ""}
     <details class="more"><summary>Installed features</summary><div class="card">Tracer backend: <b>${esc(f.backend)}</b>
     <div class="${f.ocr.ok ? "" : "disabled-feature"}">OCR (depth labels, header): ${f.ocr.ok ? `<span class="okc">RapidOCR</span>` : "no"}</div>${hint(f.ocr)}
     <div class="${f.ml.ok ? "" : "disabled-feature"}">ML U-Net cost map: ${f.ml.ok ? '<span class="okc">yes</span>' : "no"}</div>${hint(f.ml)}
@@ -775,8 +796,6 @@ R.open = () => {
     if (fp) { UP = await upload(fp); await showKind(UP); if (ST) $("mainBtn").textContent = "Open & analyse (replaces current)"; } };
   $("lasPick").onchange = () => { $("lasName").textContent = $("lasPick").files[0]?.name || ""; };
   if (multi) { ST.depth_sections.forEach(d => on("dsec" + d.index, () => chooseSection(d.index))); setTimeout(() => { mode = "dsec"; }, 0); }
-  SGFIG = false; SGSEL = null; if (ST && !VEC()) loadSG().catch(() => {});
-  on("rotApply", async () => { const r = await runJob(A("/rotate"), {deg: +$("rot").value || 0}, "rotate and analyse again"); await afterLoad(r.sid); render(false); });
   main(ST ? "Continue" : "Open & analyse", async () => {
     const fp = $("filePick").files[0], lp = $("lasPick").files[0];
     if (ST && !fp && $("cat").dataset.touched !== "1" && $("method").dataset.touched !== "1") { if (multi && ST.errors?.depth_section) { toast("pick a depth section first", true); return; } next(); return; }
@@ -786,12 +805,25 @@ R.open = () => {
     body.method = $("method").value; body.straighten = $("doStraight") ? $("doStraight").checked : true; if (!$("pageRow").hidden) body.page = Math.max(0, (+$("pdfPage").value || 1) - 1);
     const r = await runJob("/app/api/open", body, "loading");
     await afterLoad(r.sid); applyInputMode(); render(false);
-    if (VEC()) { Shell.go(4); return; }
+    if (VEC()) { Shell.go(SAVE_I); return; }
     if (!((ST.depth_sections || []).length > 1 && ST.errors?.depth_section)) next();
   });
   $("cat").onchange = () => { $("cat").dataset.touched = "1"; showKind(catPath()); if (ST) $("mainBtn").textContent = "Open & analyse (replaces current)"; };
   $("method").onchange = () => { $("method").dataset.touched = "1"; if (ST) $("mainBtn").textContent = "Open & analyse (replaces current)"; };
-  help(`Choose a scan from the list or a file, and optionally a reference LAS, then <b>Open & analyse</b>. On a crooked scan, straighten it below (find the grid, straighten, even the depth-line spacing; the stage views show each step). ${NAV}`);
+  help(`Choose a scan from the list or a file, and optionally a reference LAS, then <b>Open & analyse</b>. A sheet with several log sections: pick one (✓ = reviewed). ${NAV}`);
+};
+// Prepare: straighten or rotate a crooked sheet (optional) -------------
+R.prepare = () => {
+  const sk = ST?.skew || [];
+  $("stepLead").textContent = "Optional: straighten a crooked sheet (find the grid, straighten it, even the depth-line spacing) or turn the whole sheet a little. Straight scans can go on.";
+  $("stepBody").innerHTML = `<div id="sgBox"></div>
+    <h3>Rotate the whole sheet</h3>
+    <div class="note">A first automatic deskew is already applied (${sk.length ? `${fmt(Math.min(...sk), 2)}° to ${fmt(Math.max(...sk), 2)}°` : "no blocks"}). If the grid still leans a little, turn it here and press Apply. For a sheared or bent sheet, use Straighten above.</div>
+    <div class="row"><label>rotate</label><input type="number" id="rot" step="0.1" min="-10" max="10" value="${ST?.rotate || 0}" style="width:6em"> °<button id="rotApply">Apply</button></div>`;
+  SGFIG = false; SGSEL = null; if (ST && !VEC()) loadSG().catch(() => {});
+  on("rotApply", async () => { const r = await runJob(A("/rotate"), {deg: +$("rot").value || 0}, "rotate and analyse again"); await afterLoad(r.sid); render(false); });
+  main("Sheet looks straight — continue", async () => { next(); });
+  help(`<b>Find crooked lines</b> places guides on the grid; drag them, then <b>Straighten</b>. The stage views compare each step. ${NAV}`);
 };
 async function chooseSection(i) { await runJob(A("/depth_section"), {index: i}, "depth section"); LAY = await api("GET", A("/layout")); await loadLabels(); await refresh(); render(false); }
 
@@ -842,7 +874,7 @@ R.tracks = async () => {
     const edited = LBL.some(l => l.added || l.value !== l.auto) || LBL.length !== (LAY.labels || []).length;
     if (edited) { await runJob(A("/depth"), {mode: "labels", labels: LBL.filter(l => l.value != null).map(l => [l.row, l.value])}, "depth from labels"); await refresh(); }
     else if (!c.px_per_ft) { toast("no depth calibration yet: edit/add labels (≥ 2) or type the first label + step", true); return; }
-    next();
+    prefetch("curves"); next();
   });
   help(`Blue = track borders, thin lines = grid, red ticks = depth numbers (orange ? = could not be read). <b>L</b> add label. ${NAV}`);
 };
@@ -895,7 +927,7 @@ function renderCurvePanel() {
 async function selectCurve(id, highlight = true) {
   await api("POST", A("/curves/select"), {id}); await loadCurves(); await refresh();
   if (highlight) LAYERS.hl = true; loadHighlight(); applyLayers();
-  if (STEP === "curves" && CVIEW === "curves") renderCurveList(); if (STEP === "trace") render(false);
+  if (STEP === "curves" && CVIEW === "curves") renderCurveList(); if (STEP === "trace" || STEP === "fix") render(false);
 }
 function renderCurveList() {
   const el = $("curveList"); if (!el || !CURV) return;
@@ -982,44 +1014,19 @@ R.curves = async () => {
   $("stepLead").textContent = CURV?.kind === "style" ? "The app lists the curves and fills in the names and scales it can read. You check each one. These curves were told apart by line style (solid, dashed, dotted; thin or thick)."
     : CURV?.kind === "color" ? "The app lists the curves and fills in the names and scales it can read. You check each one. These curves were told apart by ink colour (and line style where one colour holds two curves)."
     : "The app fills in this curve's name and scales. You check them beside the scan. A scale with no finite ends is left as a note.";
-  $("stepBody").innerHTML = `<div class="seg"><button data-v="curves" id="segCurves">Curves</button><button data-v="header" id="segHeader">Header and scales</button></div><div id="cvBody"></div>`;
+  $("stepBody").innerHTML = `<div class="card" id="cmapCard"></div><div class="seg"><button data-v="curves" id="segCurves">Curves</button><button data-v="header" id="segHeader">Header and scales</button></div><div id="cvBody"></div>`;
   await loadCurves(); await loadHeader();
   document.querySelectorAll(".seg button").forEach(b => b.onclick = () => { CVIEW = b.dataset.v; renderCurvesView(); });
   renderCurvesView(false);
-  main("Curves look right — continue", async () => { CVIEW = "curves"; next(); });
+  const cm = PROJ?.curve_map_confirmed;
+  $("cmapCard").innerHTML = cm ? `<span class="okc">Curve map confirmed</span> for this well (${cm.n} curves, ${esc(cm.at)}). Change a name or scale and confirm again if needed.`
+    : `<b>Confirm the curve map once for this well:</b> check every curve's name, track and scale, then press the blue button.`;
+  main(cm ? "Curve map confirmed — continue" : "Confirm curve map & continue", async () => { CVIEW = "curves";
+    PROJ = await api("POST", A("/project/confirm_map")); toast("curve map confirmed for this well"); prefetch("trace"); next(); });
   help(`Pick a curve to check its name and scale (beside the scan). A scale without printed numbers is typed here. <b>Header and scales</b> shows what was read from the header. ${NAV}`);
 };
 
-// Trace and fix ------------------------------------------------------
-let UPOS = -1;
-function nextUncertain() {
-  const u = CHK?.disagree || [];
-  if (!u.length) { if ($("uPos")) $("uPos").textContent = "no uncertain spots left"; return; }
-  UPOS = (UPOS + 1) % u.length; const [a, b] = u[UPOS], m = (a + b) / 2, h = Math.max(ST.width * 0.3, (b - a) / 2 + 100);
-  fitRows(m - h, m + h); $("uPos").textContent = `${UPOS + 1} of ${u.length}`;
-}
-function renderAnchors() {
-  if (!$("ancList")) return;
-  $("ancList").innerHTML = (OV?.anchors || []).map((a, i) => `<div>Pin ${i + 1} · row ${a[0].toFixed(0)}<span><a data-go="${a[0]}">go</a><a data-del="${i}" title="remove this pin">✕</a></span></div>`).join("")
-    + (OV?.strokes || []).map((st, i) => `<div>Guide ${i + 1} · rows ${st[0][0].toFixed(0)}–${st[st.length - 1][0].toFixed(0)}<span><a data-go="${st[0][0]}">go</a><a data-dels="${i}" title="remove this guide">✕</a></span></div>`).join("")
-    || '<span class="note">no pins yet</span>';
-  $("ancList").querySelectorAll("[data-go]").forEach(x => x.onclick = () => fitRows(+x.dataset.go - ST.width * 0.3, +x.dataset.go + ST.width * 0.3));
-  $("ancList").querySelectorAll("[data-del]").forEach(x => x.onclick = () => fixCall("/fix/unpin", {index: +x.dataset.del}));
-  $("ancList").querySelectorAll("[data-dels]").forEach(x => x.onclick = () => fixCall("/fix/unstroke", {index: +x.dataset.dels}));
-  $("trInfo").innerHTML = ST.traced ? `<b>${(CHK?.disagree || []).length}</b> place(s) where the line could go another way (yellow) · ${ST.n_anchors} pin(s) · ${OV?.strokes?.length || 0} guide(s)` +
-    (ST.qc ? `<br>vs reference LAS: r = <b>${fmt(ST.qc.r, 3)}</b>, RMSE ${fmt(ST.qc.rmse, 2)}` : "") : "not traced";
-}
-function renderCands() {
-  const el = $("candList"); if (!el) return; const cs = OV?.candidates || [];
-  el.innerHTML = cs.length ? cs.map(c => `<div class="item"><span style="color:${CAND_COL[c.index % CAND_COL.length]}">■</span> Line ${c.index + 1}${c.picked ? " <b>(digitized)</b>" : ""} <span class="muted">score ${fmt(c.score, 2)}</span>
-    ${c.picked ? "" : `<button data-pick="${c.index}">Use this line</button>`}</div>`).join("") : '<span class="muted">one line traced</span>';
-  el.querySelectorAll("[data-pick]").forEach(b => b.onclick = async () => { try { await runJob(A("/trace/pick"), {index: +b.dataset.pick}, "pick line"); await refresh(); CHK = null; loadChecks(); renderCands(); } catch (e) {} });
-}
-async function answer(choice) {
-  if (!CUR) return; const row = CUR.row;
-  await fixCall("/checks/answer", {id: CUR.id, choice});
-  const sp = CHK?.spots || []; CPOS = Math.max(0, sp.findIndex(s => s.row > row)); showSpot();
-}
+// Trace -------------------------------------------------------------
 function showSpot(go = true) {
   const sp = CHK?.spots || [], el = $("chkCard"); if (!el) return;
   CUR = sp.length ? sp[Math.min(CPOS, sp.length - 1)] : null;
@@ -1034,56 +1041,195 @@ function showSpot(go = true) {
   if (go) { const h = Math.max(ST.width * 0.3, (CUR.row1 - CUR.row0) / 2 + 150); fitRows(CUR.row - h, CUR.row + h); } draw();
 }
 R.trace = () => {
-  const ml = INFO.features.ml, c = active();
-  $("stepLead").textContent = (ST.grid_removed_available ? "Turn on “grid removed” (Layers) to see the scan after the printed grid is cleared. " : "")
-    + "Click the real curve wherever the line is wrong: it is redrawn through your click. You can also pin or draw along it. Tricky spots are listed below.";
+  const ml = INFO.features.ml;
+  $("stepLead").textContent = "Every curve is traced from the scan. Look over the traces here. Change how they are traced only if needed (Advanced), then fix them in the next tab.";
   $("stepBody").innerHTML = `${(ST.multi_notes || []).length ? `<div class="note">${ST.multi_notes.map(esc).join("<br>")}</div>` : ""}
     <div class="row"><label>curve</label><select id="trCurve" style="flex:1">${CURV.curves.map(x => `<option value="${x.id}" ${x.id === CURV.active ? "selected" : ""}>${esc(x.name)} · ${esc(x.track)}</option>`).join("")}</select></div>
+    <div class="note">Pick a curve to see it highlighted on the scan.</div>
     <div class="card" id="trInfo"></div>
     <div class="row"><label>line style</label><select id="tStyle"><option value="">not tagged</option><option value="solid">solid</option><option value="dashed">dashed</option><option value="dotted">dotted</option></select></div>
+    <div class="note">Line style and overlaps are saved with the training data.</div>
     <div class="row"><label>overlaps</label><span id="tOver" class="note"></span></div>
-    <div class="tools">${tool("fix", "f", "Fix: click the curve")}${tool("guide", "g", "Draw: drag along it")}${tool("circle", "c", "Circle: re-trace inside")}${tool("node", "d", "Node: drag / force-click")}</div>
-    <h3>Mark a depth range</h3><div class="note">Pick one, then drag up or down over the depths on the scan.</div>
-    <div class="tools">${tool("mright", "r", "Wrapped past right edge")}${tool("mleft", "l", "Wrapped past left edge")}${tool("mnone", "b", "No curve here")}</div>
-    <h3>Where the curve is present</h3>
-    <div class="note">Green bands are stretches with a curve. Printed headers or legends and blank stretches stay empty. Drag a band end, click a band to split, click a gap to merge, or drag “No curve here” over a stretch; then the app retraces each band on its own.</div>
-    <div class="tools">${tool("band", "a", "Adjust bands")}</div>
-    <div class="row"><button id="tRedetect">Re-detect bands</button></div>
-    <div class="row"><button id="tClrM">Clear marks</button></div>
-    <div class="row"><label class="muted">Circle radius (px) <input id="circR" type="number" value="60" min="10" max="600" step="10" style="width:5em"></label><button id="tNextU">Next place to look <span class="kbd">N</span></button><span class="note" id="uPos"></span></div>
-    <h3>Tricky spots</h3><div class="card" id="chkCard">looking for crossings and edges…</div>
-    <h3>How much did that click change?</h3><div class="card" id="prog7"><span class="note">Each click is a pin. When clicks stop changing much, you are done.</span></div>
-    <h3>Pins and guides</h3><div class="list" id="ancList"></div>
-    <details class="more"><summary>More</summary>
-    <h3>Cost map</h3><div class="radio"><label><input type="radio" name="cm" value="conventional" checked> conventional</label>
+    <details class="more"><summary>Advanced</summary>
+    <h3>Cost map</h3><div class="note">What the tracer follows. Conventional works for most scans; the U-Net options need a trained model.</div>
+    <div class="radio"><label><input type="radio" name="cm" value="conventional" checked> conventional</label>
       <label class="${ml.ok ? "" : "off"}"><input type="radio" name="cm" value="ml" ${ml.ok ? "" : "disabled"}> ML U-Net</label>
       <label class="${ml.ok ? "" : "off"}"><input type="radio" name="cm" value="blend" ${ml.ok ? "" : "disabled"}> blend (conventional + U-Net)</label>${hint(ml)}</div>
-    <div class="row"><label><input type="checkbox" id="tMask"> ignore text and stamps</label></div>
-    <h3>Lines in this working image</h3><div class="row"><label class="muted">Trace <select id="tNC"><option value="1">1 line</option><option value="2">2 lines</option><option value="3">3 lines</option></select></label></div><div class="list" id="candList"></div>
-    <h3>Advanced tools</h3><div class="tools">${tool("exclude", "x", "Not this curve")}${tool("wrap", "w", "Backup interval")}${tool("seed", "s", "Seed trace")}</div>
-    <div class="row"><button id="tRetrace">Re-trace all</button><button id="tClrA">Clear pins</button><button id="tClrX">Clear exclusions</button><button id="tClrW">Clear intervals</button><button id="tReset" class="danger">Reset trace</button></div>
-    </details>
+    <div class="row"><label><input type="checkbox" id="tMask"> ignore text and stamps</label></div><div class="note">Hides printed text and stamps from the tracer.</div>
+    <h3>Lines in this working image</h3><div class="note">Trace 2 or 3 lines when two curves share the same ink, then pick the right one.</div>
+    <div class="row"><label class="muted">Trace <select id="tNC"><option value="1">1 line</option><option value="2">2 lines</option><option value="3">3 lines</option></select></label></div><div class="list" id="candList"></div>
     <details class="more" id="mdlBox"><summary>Models and training data</summary><div id="mdl"><span class="note">…</span></div></details>
-    ${KEYS("<b>F</b> fix · <b>G</b> draw (replaces the curve over the rows you drag) · drag a green pin to move it", "<b>N</b> next place to look · <b>1</b>/<b>2</b> answer a tricky spot · <b>K</b> leave it", "<b>Z</b> undo · <b>Esc</b> pan · orange = off the track edge")}`;
-  $("trCurve").onchange = async () => { await selectCurve($("trCurve").value, false); renderTags(); };
-  renderTags(); loadModels().catch(() => {});
-  CPOS = 0; renderAnchors(); renderProgress(); loadChecks();
-  setTimeout(() => setMode("fix"), 0);
-  on("tNextU", nextUncertain);
-  const retrace = async b => { try { await runJob(A("/trace"), Object.assign({mode: document.querySelector("input[name=cm]:checked")?.value || "conventional", force: true}, b), "trace"); await refresh(); CHK = null; loadChecks(); renderCands(); } catch (e) {} };
+    </details>
+    ${KEYS("Each change in Advanced traces the selected curve again (<b>Z</b> undoes)", NAV)}`;
+  const info = () => { const t = TR?.traces || []; $("trInfo").innerHTML = `<b>${t.length}</b> curve(s) traced · selected: <b>${esc(active()?.name || "–")}</b>` + (ST.qc ? `<br>vs reference LAS: r = <b>${fmt(ST.qc.r, 3)}</b>, RMSE ${fmt(ST.qc.rmse, 2)}` : ""); };
+  $("trCurve").onchange = async () => { await selectCurve($("trCurve").value, false); renderTags(); info(); };
+  renderTags(); loadModels().catch(() => {}); info();
+  const retrace = async b => { try { await runJob(A("/trace"), Object.assign({mode: document.querySelector("input[name=cm]:checked")?.value || "conventional", force: true}, b), "trace"); await refresh(); CHK = null; GHOST = {}; renderCands(); info(); } catch (e) {} };
   document.querySelectorAll("input[name=cm]").forEach(r => r.onchange = () => retrace({}));
   api("GET", A("/trace/options")).then(o => { if ($("tMask")) $("tMask").checked = !!o.mask_other; if ($("tNC")) $("tNC").value = String(o.n_curves || 1); renderCands(); }).catch(() => {});
   $("tNC").onchange = () => retrace({n_curves: +$("tNC").value}); $("tMask").onchange = () => retrace({mask_other: $("tMask").checked});
-  on("tRetrace", async () => { await runJob(A("/retrace_all"), {}, "re-trace"); await refresh(); loadChecks(); });
-  on("tRedetect", async () => { try { await presentCall("/present/redetect", {}, "re-detect present intervals"); toast("bands re-detected"); } catch (e) {} });
-  on("tClrA", async () => { await api("POST", E("/anchors/clear")); await refresh(); loadChecks(); });
-  on("tClrX", async () => { await api("POST", E("/exclude/clear")); await refresh(); loadChecks(); });
-  on("tClrW", async () => { await api("POST", E("/backup_interval/clear")); await refresh(); renderAnchors(); });
-  on("tClrM", async () => { await fixCall("/fix/mark/clear", {}); });
-  on("tReset", async () => { if (!confirm("Reset to a fresh trace (pins, guides, exclusions and intervals removed)?")) return; await runJob(A("/trace/reset"), {}, "reset trace"); await refresh(); loadChecks(); });
-  main("Traces look good — continue", async () => { try { await saveFixes(false); } catch (e) {} next(); });
-  help(`${ST.grid_removed_available ? "Layers: turn on <b>grid removed</b> to check the clearing. " : ""}<b>F</b> fix · <b>G</b> guide · <b>N</b> next place · <b>Z</b> undo · ${NAV}`);
+  main("Traces ready — fix them", async () => { next(); });
+  help(`Look over the traced curves (colour). Open <b>Advanced</b> only if a curve follows the wrong ink. ${NAV}`);
+  prefetch("fix");
 };
+
+// Trace and fix -------------------------------------------------------
+let FX = null, SEL = null, SPOTS = [], SPOT = -1, PROJ = null, GHOST = {};
+const NEXTFIX = {effect_ft: 1, method: "retrace", spacing_ft: 1};
+const SRC = {traced: ["traced", null], near: ["re-traced near an anchor", "#16a34a"], drawn: ["drawn or dragged by hand", "#2563eb"],
+  wrap: ["wrapped (backup scale)", "#9333ea"], off: ["off the track edge", "#f97316"]};
+const FILL_TXT = {traced: ["traced only", "gaps stay empty"], retraced: ["re-traced", "gaps are traced again on the scan"], estimated: ["estimated", "short gaps are estimated"]};
+function rowClass(r, o) {
+  if (FX) { for (const m of FX.marks) if (m.kind !== "no_curve" && r >= m.row0 && r <= m.row1) return "wrap";
+    for (const st of FX.strokes) if (r >= st.row0 && r <= st.row1) return "drawn";
+    for (const a of FX.anchors) if (Math.abs(r - a.row) <= a.reach) return "near"; }
+  return o ? "off" : "traced";
+}
+async function loadFX() { FX = SID && ST?.traced ? await api("GET", A("/fix/list")) : null; if (SEL && !selItem()) SEL = null; if (STEP === "fix") { renderFixList(); renderSel(); } draw(); }
+async function loadSpots() { SPOTS = SID && ST?.traced ? (await api("GET", A("/project/spots"))).spots || [] : []; if (SPOT >= SPOTS.length) SPOT = -1; renderSpots(); drawSoon(); }
+async function loadProject() { PROJ = SID ? await api("GET", A("/project")) : null;
+  if (PROJ?.imported?.anchors) toast(`converted ${PROJ.imported.anchors} old hand correction(s) from ${PROJ.imported.files} file(s)`);
+  return PROJ; }
+const selItem = () => !SEL || !FX ? null : (SEL.type === "anchor" ? FX.anchors : SEL.type === "stroke" ? FX.strokes : FX.marks)[SEL.i];
+function prefetch(step) {                 // later tabs open with results already drawn
+  if (!SID) return;
+  if (step === "curves") { loadCurves().catch(() => {}); loadHeader().catch(() => {}); }
+  if (step === "trace") { api("GET", A("/traces")).then(t => { TR = t; }).catch(() => {}); }
+  if (step === "fix") { loadProject().catch(() => {}); loadFX().catch(() => {}); loadSpots().catch(() => {}); if (!CHK) loadChecks().catch(() => {}); }
+}
+function goRows(r0, r1) { const m = (r0 + r1) / 2, h = Math.max(ST.width * 0.3, (r1 - r0) / 2 + 100); fitRows(m - h, m + h); }
+function nextSpot() {
+  if (!SPOTS.length) { toast("no QC spots on this curve"); return; }
+  SPOT = (SPOT + 1) % SPOTS.length; const q = SPOTS[SPOT]; goRows(q.row0, q.row1); renderSpots();
+}
+function renderSpots() {
+  const el = $("spotList"); if (!el) return;
+  el.innerHTML = SPOTS.length ? SPOTS.map((q, i) => `<div class="${i === SPOT ? "sel" : ""}" data-spot="${i}"><b>${i + 1}</b> · ${fmt(q.top, 0)}–${fmt(q.base, 0)} ft · ${esc(q.why)}</div>`).join("")
+    : '<span class="note">no QC spots: no spikes, jumps or excursions found</span>';
+  el.querySelectorAll("[data-spot]").forEach(d => d.onclick = () => { SPOT = +d.dataset.spot - 1; nextSpot(); });
+}
+function renderFixPanel() {
+  const el = $("fixPanel"); if (!el) return; el.hidden = STEP !== "fix" || !SID;
+  if (el.hidden) { el.innerHTML = ""; return; }
+  const f = PROJ?.fill || "traced";
+  el.innerHTML = `<h3>Tools</h3>
+    <div class="tools col">${tool("fix", "a", "Anchor")}<div class="tip">Click the real curve: the line passes there.</div>
+    ${tool("guide", "g", "Draw")}<div class="tip">Drag along the curve: replaces the line over those depths.</div>
+    ${tool("circle", "c", "Circle")}<div class="tip">Click: re-trace only inside the circle (<kbd>Shift</kbd>+wheel = size).</div>
+    ${tool("node", "e", "Node")}<div class="tip">Drag the line to where it belongs.</div>
+    ${tool("wrap1", "w", "Wrap mark")}<div class="tip">Drag over depths where the curve went past a track edge (start near that edge).</div>
+    ${tool("void", "v", "Void")}<div class="tip">Drag over depths with no curve: left empty.</div>
+    ${tool("del", "d", "Delete")}<div class="tip">Click a fix to remove it (<b>D</b> deletes the selected fix).</div></div>
+    <div class="row"><label class="muted">circle (px)</label><input id="circR" type="number" value="60" min="10" max="600" step="10" style="width:5em"></div>
+    <h3>Next fix</h3><div class="note">Settings for the NEXT anchor or stroke only. Each fix keeps its own.</div>
+    <div class="row"><label>effect range</label><input id="nfEff" type="number" min="0.1" step="0.5" value="${NEXTFIX.effect_ft}" style="width:5em"> ft</div>
+    <div class="row"><label>method</label><select id="nfMeth"><option value="retrace">re-trace on ink</option><option value="drag">drag the line</option></select></div>
+    <div class="row"><label>spacing</label><input id="nfSp" type="number" min="0.1" step="0.5" value="${NEXTFIX.spacing_ft}" style="width:5em"> ft</div>
+    <div class="note">Effect range = how far (ft, each side) an anchor changes the line. Spacing = anchor spacing along a drawn stroke.</div>
+    <h3>Gap fill</h3><div class="seg" id="fillSeg">${Object.entries(FILL_TXT).map(([k, t]) => `<button type="button" data-fill="${k}" class="${k === f ? "on" : ""}">${t[0]}</button>`).join("")}</div>
+    <div class="note">${esc(FILL_TXT[f][1])}. Saved for this well; used when the well's LAS is built.</div>
+    <h3>QC spots <span class="kbd">N</span></h3><div class="note">Worst first. Click one, or press N for the next.</div><div class="list" id="spotList"></div>`;
+  bindTools(); document.querySelectorAll("#fixPanel button.tool").forEach(b => b.classList.toggle("active", b.dataset.mode === mode));
+  $("nfEff").onchange = () => { NEXTFIX.effect_ft = Math.max(0.1, +$("nfEff").value || 1); };
+  $("nfSp").onchange = () => { NEXTFIX.spacing_ft = Math.max(0.1, +$("nfSp").value || 1); };
+  $("nfMeth").value = NEXTFIX.method; $("nfMeth").onchange = () => { NEXTFIX.method = $("nfMeth").value; };
+  document.querySelectorAll("#fillSeg button").forEach(b => b.onclick = async () => { PROJ = await api("POST", A("/project/fill"), {fill: b.dataset.fill}); renderFixPanel(); });
+  renderSpots();
+}
+function renderFixList() {
+  const el = $("fxList"); if (!el) return; const L = [];
+  for (const a of FX?.anchors || []) L.push([a.depth, `<div data-t="anchor" data-i="${a.i}" class="${SEL?.type === "anchor" && SEL.i === a.i ? "sel" : ""}"><span class="chip" style="background:#16a34a"></span>Anchor · ${fmt(a.depth, 1)} ft · ±${fmt(a.effect_ft, 1)} ft<span><a data-x="anchor" data-i="${a.i}" title="delete">✕</a></span></div>`]);
+  for (const s of FX?.strokes || []) L.push([s.depth0, `<div data-t="stroke" data-i="${s.i}" class="${SEL?.type === "stroke" && SEL.i === s.i ? "sel" : ""}"><span class="chip" style="background:#2563eb"></span>${s.drag ? `Drag anchor · ${fmt(s.depth0, 1)} ft · ±${fmt(s.effect_ft, 1)} ft` : `Drawn · ${fmt(s.depth0, 1)}–${fmt(s.depth1, 1)} ft`}<span><a data-x="stroke" data-i="${s.i}" title="delete">✕</a></span></div>`]);
+  for (const m of FX?.marks || []) L.push([m.depth0, `<div data-t="mark" data-i="${m.i}" class="${SEL?.type === "mark" && SEL.i === m.i ? "sel" : ""}"><span class="chip" style="background:${m.kind === "no_curve" ? "#94a3b8" : "#9333ea"}"></span>${m.kind === "no_curve" ? "Void" : "Wrap " + m.kind.replace("wrapped_", "")} · ${fmt(m.depth0, 1)}–${fmt(m.depth1, 1)} ft<span><a data-x="mark" data-i="${m.i}" title="delete">✕</a></span></div>`]);
+  L.sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0));
+  el.innerHTML = L.map(x => x[1]).join("") || '<span class="note">no fixes yet</span>';
+  el.querySelectorAll("div[data-t]").forEach(d => d.onclick = ev => { if (ev.target.dataset.x) return; select({type: d.dataset.t, i: +d.dataset.i}, true); });
+  el.querySelectorAll("a[data-x]").forEach(a => a.onclick = () => delFix({type: a.dataset.x, i: +a.dataset.i}));
+}
+function select(s, go) {
+  SEL = s; const it = selItem(); renderFixList(); renderSel();
+  if (go && it) goRows(it.row0 ?? it.row ?? 0, it.row1 ?? it.row ?? 0); draw();
+}
+function renderSel() {
+  const el = $("selBox"); if (!el) return; const it = selItem();
+  if (!it) { el.innerHTML = '<span class="note">Click a fix (green dot, list entry) to change its own settings.</span>'; return; }
+  if (SEL.type === "anchor" || (SEL.type === "stroke" && it.drag)) {
+    el.innerHTML = `<b>${SEL.type === "anchor" ? "Anchor" : "Drag anchor"}</b> at ${fmt(it.depth ?? it.depth0, 1)} ft
+      <div class="row"><label>effect range</label><input id="sEff" type="number" min="0.1" step="0.5" value="${fmt(it.effect_ft, 1)}" style="width:5em"> ft</div>
+      ${SEL.type === "anchor" ? `<div class="row"><label>method</label><select id="sMeth"><option value="retrace">re-trace on ink</option><option value="drag">drag the line</option></select></div>` : ""}
+      <div class="row"><button id="sApply" class="primary">Apply to this anchor</button><button id="sDel" class="danger">Delete <span class="kbd">D</span></button></div>
+      <div class="note">Changes this anchor only; other anchors keep their settings.</div>`;
+    on("sApply", async () => { const eff = Math.max(0.1, +$("sEff").value || 1);
+      if (SEL.type === "anchor") await fixCall("/fix/anchor", {index: SEL.i, effect_ft: eff, method: $("sMeth").value});
+      else await fixCall("/fix/stroke_settings", {index: SEL.i, effect_ft: eff}); SEL = null; renderSel(); });
+  } else if (SEL.type === "stroke") {
+    el.innerHTML = `<b>Drawn stroke</b> ${fmt(it.depth0, 1)}–${fmt(it.depth1, 1)} ft
+      <div class="row"><label>spacing</label><input id="sSp" type="number" min="0.1" step="0.5" value="${fmt(it.spacing_ft, 1)}" style="width:5em"> ft</div>
+      <div class="row"><button id="sApply" class="primary">Apply to this stroke</button><button id="sDel" class="danger">Delete <span class="kbd">D</span></button></div>
+      <div class="note">Spacing of the anchors this stroke is saved as.</div>`;
+    on("sApply", () => fixCall("/fix/stroke_settings", {index: SEL.i, spacing_ft: Math.max(0.1, +$("sSp").value || 1)}));
+  } else {
+    el.innerHTML = `<b>${it.kind === "no_curve" ? "Void" : "Wrap mark (" + it.kind.replace("wrapped_", "") + " edge)"}</b> ${fmt(it.depth0, 1)}–${fmt(it.depth1, 1)} ft
+      <div class="row"><button id="sDel" class="danger">Delete <span class="kbd">D</span></button></div>`;
+  }
+  if ($("sMeth")) $("sMeth").value = "retrace";
+  on("sDel", () => delFix(SEL));
+}
+async function delFix(s) {
+  if (!s) return; const path = s.type === "anchor" ? "/fix/unpin" : s.type === "stroke" ? "/fix/unstroke" : "/fix/mark/delete";
+  SEL = null; await fixCall(path, {index: s.i});
+}
+function renderLegend() {
+  const el = $("legend"); if (!el) return; const col = active()?.color || "#d62728";
+  el.innerHTML = Object.entries(SRC).map(([k, [lab, c]]) => `<span><i style="background:${c || col}"></i>${lab}</span>`).join("")
+    + `<span><i class="dot" style="border-color:#475569"></i>old curve (dotted)</span><span><i style="background:#94a3b8"></i>void</span>`;
+}
+function renderQueue() {
+  const el = $("queue"); if (!el) return; const ds = ST.depth_sections || [];
+  if (ds.length < 2) { el.innerHTML = ""; return; }
+  const rv = new Set(PROJ?.reviewed || []), n = ds.filter(d => rv.has(d.index)).length;
+  el.innerHTML = `<h3>Sections</h3><div class="note">Reviewed ${n} / ${ds.length} (${Math.round(100 * n / ds.length)}%)</div>
+    <div class="row"><button id="qDone" class="primary">Section reviewed — next section</button></div>`;
+  on("qDone", async () => { PROJ = await api("POST", A("/project/review"), {index: ST.depth_section, done: true});
+    const nx = ds.find(d => !new Set(PROJ.reviewed).has(d.index)); if (!nx) { toast("every section reviewed"); renderQueue(); return; }
+    await chooseSection(nx.index); });
+}
+R.fix = async () => {
+  $("stepLead").textContent = "Fix the traces with the tools on the left: click the real curve, draw along it, or mark wrapped and empty depths. Every fix keeps its own settings and is remembered in the well's project file.";
+  $("stepBody").innerHTML = `<div class="row"><label>curve</label><select id="fxCurve" style="flex:1">${CURV.curves.map(x => `<option value="${x.id}" ${x.id === CURV.active ? "selected" : ""}>${esc(x.name)} · ${esc(x.track)}</option>`).join("")}</select></div>
+    <div class="card" id="pjCard"><span class="note">…</span></div>
+    <h3>Selected fix</h3><div class="card" id="selBox"></div>
+    <h3>Fixes on this curve</h3><div class="list" id="fxList"></div>
+    <h3>Colours</h3><div class="legend" id="legend"></div>
+    <h3>How much did that change?</h3><div class="card" id="prog7"><span class="note">When fixes stop changing much, you are done.</span></div>
+    <div id="queue"></div>
+    <details class="more"><summary>Tricky spots (crossings, track edges)</summary><div class="card" id="chkCard">…</div></details>
+    ${KEYS("<b>A</b> anchor · <b>G</b> draw · <b>C</b> circle · <b>E</b> node · <b>W</b> wrap · <b>V</b> void · <b>D</b> delete", "<b>N</b> next QC spot · <b>Z</b> undo · <b>Y</b> redo · <b>Esc</b> pan", "drag a green dot to move it · click it to change its settings", NAV)}`;
+  $("fxCurve").onchange = async () => { await selectCurve($("fxCurve").value, false); };
+  await loadProject();
+  if (PROJ?.pending > 0) { try { const r = await fixCall("/project/load_fixes", {}); toast(`${PROJ.pending} remembered fix(es) applied (Z undoes)`); } catch (e) {} await loadProject(); }
+  if (!GHOST[CURV.active] && OV?.trace) GHOST[CURV.active] = OV.trace.map(q => [q[0], q[1]]);
+  renderPj(); renderFixPanel(); renderLegend(); renderQueue(); renderProgress();
+  await Promise.all([loadFX(), loadSpots()]); CPOS = 0; if (!CHK) loadChecks(); else showSpot(false);
+  setTimeout(() => setMode("fix"), 0);
+  main("Fixes done — check & save", async () => { try { await saveFixes(false); } catch (e) {} next(); });
+  help(`<b>A</b> anchor · <b>G</b> draw · <b>W</b> wrap · <b>V</b> void · <b>D</b> delete · <b>N</b> next QC spot · <b>Z</b>/<b>Y</b> undo/redo. ${ST.grid_removed_available ? "Layers: <b>grid removed + faint grid</b> shows what the tracer sees. " : ""}${NAV}`);
+};
+function renderPj() {
+  const el = $("pjCard"); if (!el || !PROJ) return;
+  el.innerHTML = `Remembered in <code>${esc(PROJ.path)}</code>: <b>${PROJ.stored}</b> fix(es) on this curve${PROJ.error ? `<div class="err">${esc(PROJ.error)}</div>` : ""}`;
+}
+function renderCands() {
+  const el = $("candList"); if (!el) return; const cs = OV?.candidates || [];
+  el.innerHTML = cs.length ? cs.map(c => `<div class="item"><span style="color:${CAND_COL[c.index % CAND_COL.length]}">■</span> Line ${c.index + 1}${c.picked ? " <b>(digitized)</b>" : ""} <span class="muted">score ${fmt(c.score, 2)}</span>
+    ${c.picked ? "" : `<button data-pick="${c.index}">Use this line</button>`}</div>`).join("") : '<span class="muted">one line traced</span>';
+  el.querySelectorAll("[data-pick]").forEach(b => b.onclick = async () => { try { await runJob(A("/trace/pick"), {index: +b.dataset.pick}, "pick line"); await refresh(); CHK = null; GHOST = {}; renderCands(); } catch (e) {} });
+}
+async function answer(choice) {
+  if (!CUR) return; const row = CUR.row;
+  await fixCall("/checks/answer", {id: CUR.id, choice});
+  const sp = CHK?.spots || []; CPOS = Math.max(0, sp.findIndex(s => s.row > row)); showSpot();
+}
 
 // line style / overlap tags of the selected curve (saved with the training data, 0.5.0)
 function renderTags() {
@@ -1135,7 +1281,6 @@ R.save = async () => {
   $("stepBody").innerHTML = (VEC() ? `<div class="card vnote"><b>${VNOTE}:</b> every curve was read from its path in the PDF (page ${(ST.vector?.page ?? 0) + 1}).</div>` : "") + `<h3>Plot</h3>
     <details class="dd" id="logDD"><summary id="logSum"></summary><div class="ddl">${LOGS.curves.map(q => `<label><input type="checkbox" data-log="${q.id}" ${LOGSEL.has(q.id) ? "checked" : ""}><span class="chip" style="background:${q.color}"></span>${esc(q.name)} <span class="muted">${esc(q.track || "")}</span></label>`).join("")}
       <div class="row"><button id="logAll">All</button><button id="logNone">None</button></div></div></details>
-    <div class="row"><label style="min-width:0"><input type="checkbox" id="showImg" ${SHOWIMG ? "checked" : ""}> show the original image</label></div>
     <h3>Compare with the reference LAS</h3><div id="cmp"><span class="note">…</span></div>
     <div class="row"><label class="filebtn">load a reference LAS <input type="file" id="refPick" accept=".las"></label></div>
     <h3>Outputs</h3><div class="note">Nothing is written until you press a button.</div>
@@ -1151,12 +1296,11 @@ R.save = async () => {
   document.querySelectorAll("input[data-log]").forEach(cb => cb.onchange = () => { cb.checked ? LOGSEL.add(cb.dataset.log) : LOGSEL.delete(cb.dataset.log); sum(); });
   const all = v => { document.querySelectorAll("input[data-log]").forEach(cb => { cb.checked = v; }); LOGSEL = new Set(v ? ids : []); sum(); };
   on("logAll", () => all(true)); on("logNone", () => all(false)); sum();
-  $("showImg").onchange = () => { SHOWIMG = $("showImg").checked; applyLayers(); };
   const stepOk = () => { const v = +$("xStep").value, ok = Number.isFinite(v) && v > 0;   // any typed step > 0 ft
     if ($("xStepMsg")) $("xStepMsg").textContent = ok ? "" : " enter a step greater than 0";
     if (!ok) { toast("LAS step must be a number of feet greater than 0", true); throw new Error("bad step"); } return v; };
   $("xStep").oninput = () => { LASSTEP = $("xStep").value; const v = +LASSTEP; $("xStepMsg").textContent = Number.isFinite(v) && v > 0 ? "" : " enter a step greater than 0"; };
-  const body = () => ({step: stepOk(), ids: [...LOGSEL], image: SHOWIMG});
+  const body = () => ({step: stepOk(), ids: [...LOGSEL], image: true});
   const after = async r => { toast("written: " + r.written.map(p => p.split(/[\\/]/).pop()).join(", ")); await refresh(false); render(false); };
   // the box shows the short folder label; only a typed change is posted (the label is never sent back as a path)
   on("xSet", async () => { if ($("xDir").value === x.folder) return; await api("POST", A("/export/folder"), {path: $("xDir").value}); await refresh(false); render(false); });
@@ -1164,7 +1308,7 @@ R.save = async () => {
   on("xOpen", async () => api("POST", "/shell/api/open_folder", {path: ST.export.folder_abs}));
   $("refPick").onchange = async () => { const fp = $("refPick").files[0]; if (!fp) return; await api("POST", A("/reference"), {las: await upload(fp)}); await refresh(false); render(false); };
   main("Save LAS", async () => { if ($("xDir").value !== x.folder) await api("POST", A("/export/folder"), {path: $("xDir").value});
-    await after(await api("POST", A("/export/las"), {step: stepOk()})); Shell.complete(4, false); });
+    await after(await api("POST", A("/export/las"), {step: stepOk()})); Shell.complete(SAVE_I, false); });
   help(`Left: the scan as printed. Right: the digitized logs at the same depth. Check the match with the reference LAS, then press <b>Save LAS</b>. ${NAV}`);
   const q = await api("GET", A("/compare"));
   if (!q.available) { $("cmp").innerHTML = `<div class="card">No reference LAS loaded: you can still save.</div>`; return; }

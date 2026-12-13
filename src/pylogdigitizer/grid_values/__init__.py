@@ -61,12 +61,25 @@ def fit_line_values(line_x, labels, kind: str | None = None, tol_lines: float = 
                     continue
                 c2 = _fit(xs[inl], ys[inl])
                 res = float(np.sqrt(np.mean(((ys[inl] - c2[0]) / c2[1] - xs[inl]) ** 2)))
-                score = (int(inl.sum()), -res)
-                if best is None or score > best[0]:
-                    best = (score, k, c2, inl, res, xs, vs)
+                # tie-break: a pair fit has ~0 residual on its own two labels, so residuals that differ only by
+                # rounding (platform BLAS) are a tie; then prefer the model closest to all labels (sum of |dx|)
+                dev = float(np.sum(np.abs((ys - c2[0]) / c2[1] - xs)))
+                n_in = int(inl.sum())
+                if best is None:
+                    better = True
+                else:
+                    b_in, b_res, b_dev = best[0]
+                    if n_in != b_in:
+                        better = n_in > b_in
+                    elif abs(res - b_res) > 1e-6:
+                        better = res < b_res
+                    else:
+                        better = dev < b_dev - 1e-9
+                if better:
+                    best = ((n_in, res, dev), k, c2, inl, res, xs, vs)
     if best is None:
         return None
-    (_, _), k, c, inl, res, xs, vs = best
+    _, k, c, inl, res, xs, vs = best
     model = (lambda x: c[0] + c[1] * np.asarray(x, float)) if k == "linear" else \
             (lambda x: 10 ** (c[0] + c[1] * np.asarray(x, float)))
     raw = model(lx)

@@ -1270,6 +1270,11 @@ def trace_by_lines(curves: list, n_lines: int | None = None, paper_jump: float =
                                                             key=lambda c: -(c.get("coverage") or 0)))[:K]
         return _drop_note([c for c in cs if c not in want], cs, K, "colour")
 
+    if K == 1 and len(hdr) == 1:
+        # one curve named here: keep its own trace (hybrid, its line style preferred). Re-tracing a single
+        # line with no style preference only loses the hybrid trace (MOBIL DT: r .984 -> .938)
+        return _drop_note([c for c in cs if c is not hdr[0]], cs, 1, "line style")
+
     def run(**kw):
         kw0, T0 = dict(s0.trace_kw), s0.T
         s0.trace_kw.pop("avoid_paths", None)

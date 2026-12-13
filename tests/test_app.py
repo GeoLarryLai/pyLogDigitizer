@@ -543,3 +543,46 @@ def test_core_api_sessions_still_editable(project):
     assert c.post(f"/core/api/sessions/{sid}/depth", json={"anchors": [[0, 1000], [H, 1300]]}).status_code == 200
     r = c.post(f"/core/api/sessions/{sid}/anchors", json={"row": 1500, "x": float(xa(1500))})
     assert r.status_code == 200, r.text
+
+
+def test_fixes_remembered_in_project_file_with_redo(app_sid):
+    """Fixes go to the well's .pld (each anchor with its own settings), redo works, and a new session of the
+    same scan gets the remembered fixes back."""
+    from pylogdigitizer.project import open_project
+    c, sid, root = app_sid
+    A = lambda p: f"/app/api/{sid}{p}"
+    r = c.post(A("/fix/pin"), json={"row": 1800, "x": 100, "effect_ft": 3.0}).json(); assert r["remembered"]["added"] >= 1
+    c.post(A("/fix/pin"), json={"row": 900, "x": 100, "effect_ft": 2.0, "method": "drag"})
+    L = c.get(A("/fix/list")).json(); assert any(s["drag"] for s in L["strokes"])
+    i = min(L["anchors"], key=lambda a: abs(a["row"] - 1800))["i"]
+    before = {a["i"]: a["effect_ft"] for a in L["anchors"]}
+    c.post(A("/fix/anchor"), json={"index": i, "effect_ft": 7.5})
+    after = {a["i"]: a["effect_ft"] for a in c.get(A("/fix/list")).json()["anchors"]}
+    assert after[i] == 7.5 and all(after[k] == v for k, v in before.items() if k != i)          # this anchor only
+    c.post(A("/fix/mark"), json={"rows": [2400, 2450], "kind": "no_curve"})
+    c.post(A("/fix/mark"), json={"rows": [2500, 2550], "kind": "wrapped_right"})
+    pld = root / "projects" / "SYN_1.pld"
+    with open_project(pld) as st:
+        an = st.list_anchors("GR"); kinds = {a.kind for a in an}
+        assert {"point", "void", "wrap"} <= kinds and any(a.settings.get("effect_ft") == 7.5 for a in an)
+        assert any(a.settings.get("method") == "drag" for a in an)
+    m = c.get(A("/fix/list")).json()["marks"]; assert len(m) == 2
+    assert len(c.post(A("/fix/mark/delete"), json={"index": 0}).json()["undo"]) >= 1
+    u = c.post(A("/undo")).json(); assert u["undone"] == "remove mark" and u["redo"] == ["remove mark"]
+    assert len(c.get(A("/fix/list")).json()["marks"]) == 2
+    rd = c.post(A("/redo")).json(); assert rd["redone"] == "remove mark" and len(c.get(A("/fix/list")).json()["marks"]) == 1
+    assert c.post(A("/redo")).status_code == 400
+    p = c.get(A("/project")).json(); assert p["stored"] >= 3 and p["path"].startswith("projects") and p["pending"] == 0
+    assert c.post(A("/project/fill"), json={"fill": "estimated"}).json()["fill"] == "estimated"
+    assert c.post(A("/project/confirm_map")).json()["curve_map_confirmed"]["n"] >= 1
+    assert "spots" in c.get(A("/project/spots")).json()
+    n_fix = c.get(A("/state")).json()["n_anchors"]
+    j = wait(c, c.post("/app/api/open", json=dict(scan="example_data/SYN_1/syn.tif", well="SYN_1", curve="GR", auto_layout=False,
+                                                  settings=dict(scale=[0, 150], trace_kw={"straight_len": 0}))))
+    sid2 = j["result"]["sid"]; B = lambda p: f"/app/api/{sid2}{p}"
+    wait(c, c.post(B("/section"), json={"box": [0, W], "rows": [0, H]}))                 # same steps as the first session
+    wait(c, c.post(B("/depth"), json={"mode": "labels", "labels": [[0, 1000], [H, 1300]]}))
+    p2 = c.get(B("/project")).json(); assert 1 <= p2["pending"] <= p["stored"]
+    r2 = c.post(B("/project/load_fixes")).json(); assert r2["n_anchors"] >= 1
+    assert c.get(B("/project")).json()["stored"] == p["stored"]                     # applying them again changes nothing stored
+    assert len(c.get(B("/fix/list")).json()["marks"]) == 1 and n_fix >= 1

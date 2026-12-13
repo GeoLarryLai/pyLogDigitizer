@@ -92,8 +92,8 @@ def test_app_candidate_picker(tmp_path):
     wait(c.post(f"/app/api/{sid}/trace/pick", json={"index": other}))
     assert c.get(f"/app/api/{sid}/trace/options").json()["picked"] == other
     ov2 = c.get(f"/core/api/sessions/{sid}/overlay").json()
-    xs = lambda t: np.array([p[1] for p in t])
-    assert np.median(np.abs(xs(ov2["trace"])[:len(cands[other]["trace"])] - xs(cands[other]["trace"]))) < 3
+    xs = lambda t: np.array([np.nan if p[1] is None else p[1] for p in t], float)      # empty rows come as null: the line breaks there
+    assert np.nanmedian(np.abs(xs(ov2["trace"])[:len(cands[other]["trace"])] - xs(cands[other]["trace"]))) < 3
     st = c.get(f"/app/api/{sid}/state").json(); assert st["undo"][-1] == f"pick curve {other + 1}"
     assert c.post(f"/app/api/{sid}/undo").status_code == 200
     assert c.get(f"/app/api/{sid}/trace/options").json()["picked"] == first
