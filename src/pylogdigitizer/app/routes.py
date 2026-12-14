@@ -40,12 +40,11 @@ from pylogdigitizer.track_grid_detection import LayoutError
 from pylogdigitizer.web_editor.app import _clean, _Entry, catalog, SETTING_KEYS, catalog_runs_for, apply_profile_scales
 from pylogdigitizer.web_editor.tiles import TilePyramid
 from pylogdigitizer.app.shell import ExportGuard, UndoStack
-from pylogdigitizer.project.curve_rules import RULES_VERSION, family_of
-from pylogdigitizer.project.fix_link import (add_drag, apply_to_session, fix_settings, import_manual_json, import_old_state, not_in_session, session_fixes,
-                                             stroke_key, sync_store)
+from pylogdigitizer.project.app_trace import has_stored_trace, save_session_trace
+from pylogdigitizer.project.curve_rules import RULES_VERSION
+from pylogdigitizer.project.fix_link import (apply_to_session, import_manual_json, import_old_state, not_in_session, session_fixes, sync_store)
 from pylogdigitizer.project.pipeline import FILL_LEVELS
-from pylogdigitizer.project.qc_rules import check_spots, qc_curve
-from pylogdigitizer.project.store import DEFAULT_SETTINGS, open_project
+from pylogdigitizer.project.store import open_project
 
 
 def _display_path(path, root: Path) -> str:
@@ -596,7 +595,7 @@ def install(app, root: Path, runner) -> None:
             scaled = "scale" not in c["review"]
             cs = open_color_curve(tif, cv, s.well, kw_c, x_range=ID["tracks"][c["track"]],
                                   first_depth=s.first_depth, label_interval=s.label_interval,
-                                  auto_backup=scaled, las_path=s.las_path, layout=s.L)
+                                  auto_backup=scaled, las_path=s.las_path, layout=s.L, bridge_text=True)
             if cs.dm is None and s.depth_anchors and cs.L is not None:   # depth numbers not read on this
                 try:                                                     # curve's image: use the sheet's
                     cs.set_depth_anchors(s.depth_anchors); cs.errors.pop("depth", None)
@@ -615,6 +614,8 @@ def install(app, root: Path, runner) -> None:
                     c["scale_frac"] = fr
                     cs.scale["frac"] = fr
             c["s"] = cs
+            from pylogdigitizer.memory_release import release_memory
+            release_memory(1.0)                  # one curve at a time: freed working images go back to the system
         if straight_bw or rgb is not None:   # two or more curves in one track: picked by line (as many
             from pylogdigitizer.workflows import trace_by_lines      # lines as the header names), style or
             notes = []                                               # colour a vote
@@ -676,14 +677,15 @@ def install(app, root: Path, runner) -> None:
         src = scan
         if rotate:
             src = rotated_copy(scan, rotate)
-        raw = src
+        raw = src; rows_out: dict = {}
         if straight:                       # 0.5.0: the straightened copy is analysed instead
             j.progress(0, 10, "straightening the scan")
             even_info = {}
-            src = straightened_copy(raw, straight["lattice"], bool(straight.get("even_depth", True)), even_info)
+            src = straightened_copy(raw, straight["lattice"], bool(straight.get("even_depth", True)), even_info, rows_out)
             straight = dict(straight, even_info=even_info)
         N0 = 6
         s = AssistedSession(src, curve=curve, well=well, las_path=las, auto_layout=bool(body.get("auto_layout", True)), **kw)
+        s.bridge_text = True                  # text on the curve is not traced by the first automatic trace (text_over_curve)
         s.open(progress=lambda i, n, m: j.progress(i, N0 + 4, m))
         try:                               # scans without a usable dpi tag are read as 300 dpi: say so
             from pylogdigitizer.scan_io import scan_resolution
@@ -692,6 +694,7 @@ def install(app, root: Path, runner) -> None:
         except Exception:
             pass
         sid = sid or uuid.uuid4().hex[:10]; e = _Entry(s); e.sid = sid; e.undo = UndoStack(); e.redo = UndoStack(); e.base = s
+        e.orig_rows = rows_out.get("rows")      # for the Scan layer of the fix step: where each straightened row came from
         e.guard = ExportGuard(guard_default / f"{safe_name(s.well, 'well')}_{safe_name(scan.stem, 'scan')}")
         e.app = dict(name="", scan_stem=scan.name, curve=curve, initial_scale=dict(s.scale), header_rows=None, header_ocr=None,
                      header_choice=None, settings=st, label_values=None, rotate=float(rotate), body=dict(body),
@@ -751,12 +754,12 @@ def install(app, root: Path, runner) -> None:
         Image.fromarray(out).save(q, **copy_dpi(scan))
         return q
 
-    def straightened_copy(src: Path, lattice: dict, even_depth: bool = True, even_info: dict | None = None) -> Path:
+    def straightened_copy(src: Path, lattice: dict, even_depth: bool = True, even_info: dict | None = None, rows_out: dict | None = None) -> Path:
         from pylogdigitizer import straighten as sg
         from pylogdigitizer.grid_rectify import Lattice
         d = Path(tempfile.mkdtemp(prefix="straight_", dir=run_dir))
         return sg.straighten_file(src, d / (Path(src).stem + ".tif"), Lattice.from_dict(lattice),
-                                 even_depth=even_depth, even_info=even_info)
+                                 even_depth=even_depth, even_info=even_info, rows_out=rows_out)
 
     def detect(scan: Path, page: int = 0) -> dict:
         from pylogdigitizer.input_kind import detect_input_kind
@@ -1828,7 +1831,6 @@ def install(app, root: Path, runner) -> None:
             return dict(n=len(e.app["header_rows"]))
         return job(e, "Header OCR", work)
 
-
     def retrace_by_track(curves, j=None, n0: int = 0, N: int = 1, label: str = "re-tracing") -> None:
         """Re-trace curve sessions after a depth or track change.
 
@@ -2073,6 +2075,7 @@ def install(app, root: Path, runner) -> None:
             else:
                 j.progress(0, 1, f"{mode} cost map + trace" + (" (U-Net)" if mode != "conventional" else ""))
                 s.set_cost_mode(mode, ml_model=f["ml"]["model"] if mode != "conventional" else None)
+            renew_trace(e)
             return dict(ok=True)
         return job(e, "Trace", work)
 
@@ -2103,180 +2106,6 @@ def install(app, root: Path, runner) -> None:
             s.auto_trace(anchors_panel=s.anchors or None, excluded=s.excluded or None, strokes=s.strokes or None)
             return dict(ok=True, picked=s.T.get("picked"))
         return job(e, "Pick curve", work)
-
-    @app.post("/app/api/{sid}/retrace_all")
-    def retrace(sid: str):
-        e = get(sid); push_undo(e, "re-trace all")
-        return job(e, "Re-trace", lambda j: (j.progress(0, 1, "global re-trace with all anchors"), e.s.retrace_all(), dict(ok=True))[-1])
-
-    @app.post("/app/api/{sid}/trace/reset")
-    def trace_reset(sid: str):
-        e = get(sid); push_undo(e, "reset trace")
-        def work(j):
-            s = e.s; s.backup_intervals = []; s.trace_kw.pop("cost_mode", None); s._prob_map = None
-            j.progress(0, 1, "fresh conventional trace"); s.auto_trace(); return dict(ok=True)
-        return job(e, "Reset trace", work)
-
-    # ---------------- step 7: guided fixing (click where wrong, guide strokes, check spots, progress)
-    import time as _time
-
-    def guided(e: _Entry, label: str, fn) -> dict:
-        """Run one guided edit (app undo snapshot first) and return what the page needs to redraw."""
-        push_undo(e, label); t = _time.perf_counter()
-        try:
-            out = locked(e, fn)
-        except Exception:
-            e.undo.pop()                      # a refused edit leaves nothing to undo
-            raise
-        s = e.s; saved = remember(e)
-        return _clean(dict(result=list(out) if isinstance(out, tuple) else None, ms=round(1000 * (_time.perf_counter() - t)),
-                           retrace=getattr(s, "last_retrace", None), progress=s.progress(), n_anchors=len(s.anchors),
-                           n_strokes=len(s.strokes), undo=e.undo.labels()[-8:], redo=[], remembered=saved))
-
-    @app.post("/app/api/{sid}/fix/pin")
-    def fix_pin(sid: str, body: dict = Body(...)):
-        """{row, x}: the trace must pass here (click on the real curve where the trace is wrong)."""
-        e = get(sid); row, x = float(body["row"]), float(body["x"])
-        eff = float(body.get("effect_ft", DEFAULT_SETTINGS["effect_ft"]))
-        if body.get("method") == "drag":
-            return guided(e, "drag anchor", lambda s: add_drag(s, row, float(s.sheet_to_panel(row, x)), eff))
-        return guided(e, "anchor", lambda s: s.pin(row, x, snap=bool(body.get("snap", True)), window_ft=eff))
-
-    @app.post("/app/api/{sid}/fix/mark")
-    def fix_mark(sid: str, body: dict = Body(...)):
-        """{rows: [r0, r1], kind: wrapped_right | wrapped_left | no_curve}: mark a depth range by hand."""
-        e = get(sid); a, b = (float(v) for v in body["rows"])
-        return guided(e, "mark " + str(body.get("kind", "")).replace("_", " "), lambda s: s.mark_rows(a, b, str(body["kind"])))
-
-    @app.post("/app/api/{sid}/fix/mark/clear")
-    def fix_mark_clear(sid: str):
-        e = get(sid)
-        return guided(e, "clear marks", lambda s: s.clear_marks())
-
-    def _present_payload(s):
-        return dict(ok=True, intervals=[list(a) for a in s.present_intervals],
-                    user=bool(s.present_intervals_user),
-                    print_blocks=[list(a) for a in s.print_blocks])
-
-    @app.get("/app/api/{sid}/present")
-    def present_get(sid: str):
-        """Detected or user-edited present bands (sheet rows) and printed-text / header blocks."""
-        e = get(sid)
-        return _present_payload(e.s)
-
-    @app.post("/app/api/{sid}/present")
-    def present_set(sid: str, body: dict = Body(default={})):
-        """{intervals: [[r0, r1], ...]}: use these present bands and retrace each independently."""
-        e = get(sid); ivs = body.get("intervals") or []
-        push_undo(e, "edit present intervals")
-        def work(j):
-            j.progress(0, 1, "trace present intervals")
-            e.s.set_present_intervals(ivs, user=True)
-            return _present_payload(e.s)
-        return job(e, "Trace present intervals", work)
-
-    @app.post("/app/api/{sid}/present/split")
-    def present_split(sid: str, body: dict = Body(...)):
-        """{row}: split the present band that contains this sheet row, then retrace each piece."""
-        e = get(sid); push_undo(e, "split present interval")
-        def work(j):
-            j.progress(0, 1, "split and retrace")
-            e.s.split_present_interval(float(body["row"]))
-            return _present_payload(e.s)
-        return job(e, "Split present interval", work)
-
-    @app.post("/app/api/{sid}/present/merge")
-    def present_merge(sid: str, body: dict = Body(...)):
-        """{row}: merge the two present bands on either side of this gap, then retrace."""
-        e = get(sid); push_undo(e, "merge present intervals")
-        def work(j):
-            j.progress(0, 1, "merge and retrace")
-            e.s.merge_present_at(float(body["row"]))
-            return _present_payload(e.s)
-        return job(e, "Merge present intervals", work)
-
-    @app.post("/app/api/{sid}/present/gap")
-    def present_gap(sid: str, body: dict = Body(...)):
-        """{rows: [r0, r1]}: mark this stretch as no-curve, then retrace the remaining bands."""
-        e = get(sid); a, b = (float(v) for v in body["rows"])
-        push_undo(e, "mark no-curve gap")
-        def work(j):
-            j.progress(0, 1, "gap and retrace")
-            e.s.punch_present_gap(a, b)
-            return _present_payload(e.s)
-        return job(e, "Mark no-curve gap", work)
-
-    @app.post("/app/api/{sid}/present/redetect")
-    def present_redetect(sid: str):
-        """Clear user band edits, detect present intervals from the scan again, and retrace."""
-        e = get(sid); push_undo(e, "re-detect present intervals")
-        def work(j):
-            j.progress(0, 1, "re-detect and retrace")
-            e.s.redetect_present_intervals()
-            return _present_payload(e.s)
-        return job(e, "Re-detect present intervals", work)
-
-    @app.post("/app/api/{sid}/fix/move")
-    def fix_move(sid: str, body: dict = Body(...)):
-        e = get(sid)
-        return guided(e, "move pin", lambda s: s.move_pin(int(body["index"]), float(body["row"]), float(body["x"])))
-
-    @app.post("/app/api/{sid}/fix/unpin")
-    def fix_unpin(sid: str, body: dict = Body(...)):
-        e = get(sid)
-        return guided(e, "remove pin", lambda s: s.unpin(int(body["index"])))
-
-    @app.post("/app/api/{sid}/fix/stroke")
-    def fix_stroke(sid: str, body: dict = Body(...)):
-        """{points: [[row, x], ..]}: guide stroke dragged along a hard stretch."""
-        e = get(sid); sp = float(body.get("spacing_ft", DEFAULT_SETTINGS["spacing_ft"]))
-        def f(s):
-            out = s.add_stroke([(float(r), float(x)) for r, x in body["points"]])
-            fix_settings(s)[stroke_key(s.strokes[-1])] = dict(method="drag", spacing_ft=sp)
-            return out
-        return guided(e, "drawn stroke", f)
-
-    @app.post("/app/api/{sid}/fix/circle")
-    def fix_circle(sid: str, body: dict = Body(...)):
-        """{row, x, radius, through?}: re-trace only inside the cursor circle; nothing outside moves."""
-        e = get(sid)
-        return guided(e, "circle re-trace", lambda s: s.circle_retrace(float(body["row"]), float(body["x"]),
-                                                                      radius_px=float(body.get("radius", 60)), through=bool(body.get("through", False))))
-
-    @app.post("/app/api/{sid}/fix/node")
-    def fix_node(sid: str, body: dict = Body(...)):
-        """{row, x, radius}: manual node (drag or force-click); local ink snap inside the circle, instant."""
-        e = get(sid)
-        return guided(e, "node", lambda s: s.node_snap(float(body["row"]), float(body["x"]), radius_px=float(body.get("radius", 60))))
-
-    @app.post("/app/api/{sid}/fix/unstroke")
-    def fix_unstroke(sid: str, body: dict = Body(...)):
-        e = get(sid)
-        return guided(e, "remove stroke", lambda s: s.remove_stroke(int(body["index"])))
-
-    @app.get("/app/api/{sid}/fix/progress")
-    def fix_progress(sid: str):
-        e = get(sid)
-        return _clean(locked(e, lambda s: s.progress()))
-
-    @app.get("/app/api/{sid}/checks")
-    def checks(sid: str):
-        """Spots to confirm (crossovers / wrap-arounds) + where the trace disagrees with itself."""
-        e = get(sid)
-        def f(s):
-            if s.T is None:
-                raise SessionError("no trace yet")
-            sp = s.check_spots(); dis = s.disagreement; rows = s.T["rows"]
-            from pylogdigitizer import scale_wraparound as sw
-            segs = [[float(rows[a]), float(rows[min(b, len(rows) - 1)])] for a, b in sw.detect_wraps(dis > 0, 1)]
-            return dict(spots=sp, disagree=segs, decisions=s.decisions)
-        return _clean(locked(e, f))
-
-    @app.post("/app/api/{sid}/checks/answer")
-    def checks_answer(sid: str, body: dict = Body(...)):
-        """{id, choice}: choice = a candidate id ('left'/'right'/'off'/'inside') or 'skip'."""
-        e = get(sid)
-        return guided(e, "answer", lambda s: s.answer_spot(int(body["id"]), str(body["choice"])))
 
     # ---------------- undo / redo (app snapshots; the remembered fixes in the .pld follow)
     @app.post("/app/api/{sid}/undo")
@@ -2331,82 +2160,105 @@ def install(app, root: Path, runner) -> None:
             e.app["pld_error"] = f"{type(ex).__name__}: {ex}"
             return None
 
-    def fix_edit(e: _Entry, label: str, fn):
-        """A guided edit that runs through the session's own undo record (so the trace is redrawn)."""
-        return guided(e, label, lambda s: s._edit(label, lambda: fn(s)))
+    # ---------------- the traced curves themselves, in the same .pld (so the curve editor can open an app-traced well)
+    def session_has_fixes(s) -> bool:
+        return bool(s.anchors or s.strokes or s.marks)
 
-    @app.get("/app/api/{sid}/fix/list")
-    def fix_list(sid: str):
-        """Every fix of the selected curve with its own settings: anchors, drawn strokes / drag anchors, wrap marks and voids."""
-        e = get(sid); s = e.s
-        if s.T is None:
-            return dict(anchors=[], strokes=[], marks=[], defaults=DEFAULT_SETTINGS)
-        ppf = s.dm.px_per_ft if s.dm is not None else 10.0
-        dep = (lambda r: float(s.dm(float(r)))) if s.dm is not None else (lambda r: None)
-        fs = fix_settings(s); out = dict(anchors=[], strokes=[], marks=[], defaults=DEFAULT_SETTINGS, ppf=ppf)
-        for i, (r, x) in enumerate(s.anchors):
-            eff = float(s.anchor_window_ft.get((r, x), DEFAULT_SETTINGS["effect_ft"]))
-            out["anchors"].append(dict(i=i, row=float(r), x=float(s.panel_to_sheet(r, x)), depth=dep(r), effect_ft=eff, reach=eff * ppf))
-        for i, st in enumerate(s.strokes):
-            m = fs.get(stroke_key(st), {}); rr = [q[0] for q in st]
-            out["strokes"].append(dict(i=i, row0=min(rr), row1=max(rr), depth0=dep(min(rr)), depth1=dep(max(rr)), drag=bool(m.get("point")),
-                                       effect_ft=m.get("effect_ft"), spacing_ft=m.get("spacing_ft", DEFAULT_SETTINGS["spacing_ft"]),
-                                       row=m["point"][0] if m.get("point") else None))
-        for i, (a, b, k) in enumerate(s.marks):
-            out["marks"].append(dict(i=i, row0=min(a, b), row1=max(a, b), depth0=dep(min(a, b)), depth1=dep(max(a, b)), kind=k))
-        return _clean(out)
-
-    @app.post("/app/api/{sid}/fix/anchor")
-    def fix_anchor(sid: str, body: dict = Body(...)):
-        """{index, effect_ft?, method?}: change ONE anchor's own settings (other anchors are not touched)."""
-        e = get(sid); i = int(body["index"])
-        def f(s):
-            if not 0 <= i < len(s.anchors):
-                raise SessionError(f"no anchor {i}")
-            a = s.anchors[i]; eff = float(body.get("effect_ft", s.anchor_window_ft.get(a, DEFAULT_SETTINGS["effect_ft"])))
-            if body.get("method") == "drag":
-                s.anchors = [b for b in s.anchors if b != a]; s.anchor_window_ft.pop(a, None)
-                return add_drag(s, a[0], a[1], eff)
-            s.anchor_window_ft[a] = eff; s._retrace_around(a[0], eff)
-            return a
-        return fix_edit(e, "anchor settings", f)
-
-    @app.post("/app/api/{sid}/fix/stroke_settings")
-    def fix_stroke_settings(sid: str, body: dict = Body(...)):
-        """{index, spacing_ft?, effect_ft?}: settings of ONE drawn stroke / drag anchor."""
-        e = get(sid); i = int(body["index"])
-        def f(s):
-            if not 0 <= i < len(s.strokes):
-                raise SessionError(f"no stroke {i}")
-            k = stroke_key(s.strokes[i]); m = dict(fix_settings(s).get(k) or dict(method="drag", spacing_ft=DEFAULT_SETTINGS["spacing_ft"]))
-            if m.get("point") and body.get("effect_ft") is not None:         # drag anchor: re-drag with the new range
-                r, x = m["point"]; s.strokes.pop(i); fix_settings(s).pop(k, None)
-                return add_drag(s, r, x, float(body["effect_ft"]))
-            if body.get("spacing_ft") is not None:
-                m["spacing_ft"] = float(body["spacing_ft"])
-            fix_settings(s)[k] = m
+    def original_link(e: _Entry) -> dict | None:
+        """What the Scan layer needs: the unstraightened scan, the grid used to straighten it and the evened rows."""
+        raw = e.app.get("raw_src")
+        if not raw:
             return None
-        return guided(e, "stroke settings", f)
+        lat = None; st = e.app.get("straighten") or {}
+        if st.get("lattice"):
+            from pylogdigitizer.grid_rectify import Lattice
+            lat = Lattice.from_dict(st["lattice"])
+        return dict(scan=str(raw), lattice=lat, rows=getattr(e, "orig_rows", None))
 
-    @app.post("/app/api/{sid}/fix/mark/delete")
-    def fix_mark_delete(sid: str, body: dict = Body(...)):
-        """{index}: remove one wrap mark or void segment."""
-        e = get(sid); i = int(body["index"])
-        def f(s):
-            if not 0 <= i < len(s.marks):
-                raise SessionError(f"no mark {i}")
-            s.marks = [m for k, m in enumerate(s.marks) if k != i]
-            s._update_values()
-        return guided(e, "remove mark", f)
+    def body_start_depth(e: _Entry, c: dict) -> float | None:
+        """Depth where the log body starts (below the printed header): the view opens there."""
+        try:
+            s = c["s"]; br = (getattr(e, "ident", None) or {}).get("body_rows")
+            row = br[0] if br else (s.L.probe_row if s.L is not None else None)
+            return None if row is None else float(s.dm(float(row)))
+        except Exception:
+            return None
 
-    @app.post("/app/api/{sid}/fix/clear_all")
-    def fix_clear_all(sid: str):
-        """Remove every fix of the selected curve (anchors, drawn strokes, wrap marks, voids). Undo brings them back."""
+    def store_trace(e: _Entry, c: dict | None, overwrite: bool) -> bool:
+        """Keep the curve's trace in the .pld as stage B stores it (see project.app_trace). overwrite=False only fills in a
+        curve that has no stored trace yet; True renews it (only when it is stored already). Never blocks the app."""
+        if c is None or c["s"].T is None or c["s"].dm is None:
+            return False
+        try:
+            if overwrite and not pld_path(e).exists():
+                return False
+            sec = safe_name(Path(e.app["scan_stem"]).stem, "scan")
+            with open_project(pld_path(e), well=e.base.well) as st:
+                if overwrite and not has_stored_trace(st, sec, c["name"]):
+                    return False
+                return save_session_trace(st, sec, c["name"], c["s"], unit=c.get("unit"), track=c.get("track"),
+                                          overwrite=overwrite, has_fixes=session_has_fixes(c["s"]),
+                                          link=original_link(e), start_depth=body_start_depth(e, c))
+        except Exception as ex:
+            e.app["pld_error"] = f"{type(ex).__name__}: {ex}"
+            return False
+
+    def renew_trace(e: _Entry) -> None:
+        """After a fresh automatic trace: renew the stored trace of the selected curve (only one without fixes is the plain auto trace)."""
+        c = active_curve(e)
+        if c is not None and not session_has_fixes(c["s"]):
+            store_trace(e, c, True)
+
+    # ---------------- the shared curve view (the curve editor, mounted under /app/cv) works on the well's .pld
+    def mount_curve_view() -> None:
+        if getattr(app.state, "cv_app", None) is None:
+            from pylogdigitizer.trace_editor_app import create_app as editor_app
+            folder = root / "projects"; folder.mkdir(exist_ok=True)
+            app.state.cv_app = editor_app(str(folder)); app.mount("/app/cv", app.state.cv_app)
+
+    @app.post("/app/api/{sid}/fix/to_project")
+    def fix_to_project(sid: str):
+        """Store every traced curve and the fixes of the selected one in the .pld, so the shared curve view can edit them."""
+        e = get(sid); c = active_curve(e)
+        if c is None:
+            raise HTTPException(400, "no curve selected")
+        locked(e, lambda s: [store_trace(e, k, False) for k in e.curves if k["s"].T is not None and k["s"].dm is not None])
+        try:
+            with open_project(pld_path(e), well=e.base.well) as st:
+                for k in e.curves:
+                    rng = session_range(k["s"])
+                    if rng is not None:
+                        sync_store(st, k["name"], session_fixes(k["s"]), depth_range=rng)
+        except Exception as ex:
+            e.app["pld_error"] = f"{type(ex).__name__}: {ex}"
+        if e.app.get("pld_error"):
+            raise HTTPException(400, e.app["pld_error"])
+        mount_curve_view()
+        return dict(id=pld_path(e).relative_to(root / "projects").as_posix(), curve=c["name"])
+
+    @app.post("/app/api/{sid}/fix/from_project")
+    def fix_from_project(sid: str):
+        """Put the fixes the shared curve view stored in the .pld back on the curves' sessions (only curves that differ)."""
         e = get(sid)
-        def f(s):
-            s.anchors = []; s.anchor_window_ft = {}; s.strokes = []; s.marks = []
-            s._rebuild_cost(); s.retrace_all()
-        return fix_edit(e, "clear fixes", f)
+        if not pld_path(e).exists():
+            return dict(changed=[])
+        changed = []; todo = []
+        with open_project(pld_path(e), well=e.base.well) as st:
+            for c in e.curves:
+                s = c["s"]; rng = session_range(s)
+                if rng is None:
+                    continue
+                stored = st.list_anchors(c["name"], depth_range=rng); have = session_fixes(s)
+                if len(stored) != len(have) or not_in_session(stored, have):
+                    todo.append((c, stored))
+        if todo:
+            push_undo(e, "fixes from the curve view")
+            with e.lock:
+                for c, stored in todo:
+                    s = c["s"]; s.anchors = []; s.anchor_window_ft = {}; s.strokes = []; s.marks = []
+                    s._rebuild_cost(); s.retrace_all(); apply_to_session(s, stored); changed.append(c["name"])
+        s = e.s
+        return _clean(dict(changed=changed, progress=s.progress(), n_anchors=len(s.anchors), n_strokes=len(s.strokes), undo=e.undo.labels()[-8:]))
 
     def project_info(e: _Entry) -> dict:
         c = active_curve(e); s = e.s; rng = session_range(s); p = pld_path(e)
@@ -2440,16 +2292,6 @@ def install(app, root: Path, runner) -> None:
         """The well's project file: remembered fixes of the selected curve, fill level, curve map, reviewed sections."""
         return project_info(get(sid))
 
-    @app.post("/app/api/{sid}/project/load_fixes")
-    def project_load_fixes(sid: str):
-        """Put the remembered fixes of the selected curve back on its trace (a fresh trace of this scan)."""
-        e = get(sid); c = active_curve(e); rng = session_range(e.s)
-        if c is None or rng is None or not pld_path(e).exists():
-            raise HTTPException(400, "nothing remembered for this curve")
-        with open_project(pld_path(e), well=e.base.well) as st:
-            anchors = not_in_session(st.list_anchors(c["name"], depth_range=rng), session_fixes(e.s))
-        return guided(e, "remembered fixes", lambda s: apply_to_session(s, anchors))
-
     @app.post("/app/api/{sid}/project/confirm_map")
     def project_confirm_map(sid: str):
         """Confirm the curve map of this well once (names, tracks, scales of every curve in the app)."""
@@ -2466,44 +2308,6 @@ def install(app, root: Path, runner) -> None:
                                                     scan=e.app.get("scan_stem")))
         remember(e)
         return project_info(e)
-
-    @app.post("/app/api/{sid}/project/fill")
-    def project_fill(sid: str, body: dict = Body(...)):
-        """{fill: traced | retraced | estimated}: how gaps are filled when the well's LAS is built."""
-        e = get(sid); f = str(body.get("fill"))
-        if f not in FILL_LEVELS:
-            raise HTTPException(400, f"fill must be one of {', '.join(FILL_LEVELS)}")
-        with open_project(pld_path(e), well=e.base.well) as st:
-            st.put_meta("settings", {**(st.get_meta("settings") or {}), "fill": f})
-        return project_info(e)
-
-    @app.post("/app/api/{sid}/project/review")
-    def project_review(sid: str, body: dict = Body(...)):
-        """{index, done}: mark a depth section of this scan as reviewed (or not)."""
-        e = get(sid); i = int(body["index"])
-        with open_project(pld_path(e), well=e.base.well) as st:
-            rv = st.get_meta("app_reviewed") or {}; k = str(e.app.get("scan_stem")); cur = set(rv.get(k, []))
-            cur.add(i) if body.get("done", True) else cur.discard(i)
-            rv[k] = sorted(cur); st.put_meta("app_reviewed", rv)
-        return project_info(e)
-
-    @app.get("/app/api/{sid}/project/spots")
-    def project_spots(sid: str):
-        """QC spots of the selected curve (worst first): excursions, copies, jumps, spikes, with sheet rows to jump to."""
-        e = get(sid); c = active_curve(e); s = e.s
-        if c is None or s.T is None or s.dm is None:
-            return dict(spots=[])
-        from pylogdigitizer.las_export import resample
-        d, v = (np.asarray(a, float) for a in curve_series(c))
-        ok = np.isfinite(d)
-        if ok.sum() < 20:
-            return dict(spots=[])
-        o = np.argsort(d[ok]); g, gv = resample(d[ok][o], v[ok][o], 0.5)
-        flags, m = qc_curve(c["name"], gv, gv, 0.5, family_of(c["name"]))
-        sp = check_spots(g, flags)
-        for q in sp:
-            q["row0"], q["row1"] = sorted((float(s.dm.inverse(q["top"])), float(s.dm.inverse(q["base"]))))
-        return _clean(dict(spots=sp, n_flagged=int(np.nansum(flags >= 2))))
 
     # ---------------- step 9: export (the only writer)
     @app.post("/app/api/{sid}/export/folder")
@@ -2541,6 +2345,8 @@ def install(app, root: Path, runner) -> None:
         cur = next((c for c in e.curves if c["id"] == e.active), None)
         if cur is None:
             raise HTTPException(404, "no curve selected")
+        for c in e.curves:                   # the export is the explicit save: keep every traced curve in the well's .pld too
+            locked(e, lambda s, c=c: store_trace(e, c, False))
         for k in kinds:
             if k == "las":
                 def wlas(p):

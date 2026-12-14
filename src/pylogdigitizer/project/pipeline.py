@@ -43,6 +43,7 @@ DEFAULT_SETTINGS = dict(
     find_sections=True,       # A: look for log sections on long strips (else the whole scan is one section)
     straighten="auto",        # A: "auto" (straighten when the grid is bent), "off"
     use_ocr=True,             # A2 / B: read depth labels with OCR
+    text_bridge=True,         # B: the first trace joins the curve across text printed or written on it (OCR boxes)
     depth_window=None,        # A2: [top, bottom] ft; only the sections that best cover it are traced
     max_sections=2,           # A2: at most this many sections per depth window (the second only when it adds depth)
     families=list(cr.DEFAULT_FAMILIES),   # A2: curve families to propose (plus "UNK" for an unnamed main curve)
@@ -200,7 +201,8 @@ def open_hybrid_session(image: Path, rows, entry: dict, settings: dict):
         kw["wrap"] = wrap
     s = AssistedSession(str(image), curve=name, track=track, scale=(left, right), scale_type=stype, backup=backup,
                         wrap_side=wrap, use_hatch=use_hatch, first_depth=entry.get("first_depth"), label_interval=entry.get("label_interval"),
-                        use_ocr=settings.get("use_ocr", True), rows=tuple(rows) if rows else None, trace_kw=kw)
+                        use_ocr=settings.get("use_ocr", True), rows=tuple(rows) if rows else None, trace_kw=kw,
+                        bridge_text=bool(settings.get("text_bridge", True)))
     s.open()
     dr = entry.get("depth_range")
     if s.dm is None and s.depth_sections and dr:      # several log sections on the sheet: the one over the depth range
@@ -225,6 +227,21 @@ def open_hybrid_session(image: Path, rows, entry: dict, settings: dict):
     return s
 
 
+def text_boxes_info(boxes) -> list:
+    """Text boxes the first trace was joined across, as stored in the curve's info: [[row0, row1, x0, x1, confidence %]] in panel pixels."""
+    return [[int(d["r0"]), int(d["r1"]), int(d["x0"]), int(d["x1"]), int(round(100 * float(d["conf"])))] for d in boxes]
+
+
+def panel_geometry(s, step: int = 16) -> dict | None:
+    """Where the panel of a tracing session sits on its section: the left and right edge (section x) every step rows."""
+    try:
+        H = int(np.asarray(s.pan).shape[0]); row0 = float(s.section["rows"][0])
+        left, right = s._edges(row0 + np.arange(0, H + step, step))
+        return dict(kind=s.section["kind"], row0=row0, step=step, width=int(s.width), left=left, right=right)
+    except Exception:
+        return None
+
+
 def trace_hybrid(image: Path, rows, entry: dict, settings: dict) -> dict:
     """The hybrid trace (see hybrid_trace). Returns dict(depth, value, panel, clean, x, panel_rows, stats, panel_scale)."""
     from pylogdigitizer.workflows import color_curve_values
@@ -238,7 +255,7 @@ def trace_hybrid(image: Path, rows, entry: dict, settings: dict) -> dict:
     labels = np.asarray(s.L.label_rows, float) - float(s.section["rows"][0]) if s.L is not None and len(s.L.labels) else None
     return dict(depth=np.asarray(d, float), value=np.asarray(v, float), panel=s.pan, clean=clean,
                 x=np.asarray(T["x"], float), panel_rows=prow, stats=s.hybrid_stats or {}, panel_scale=sc,
-                half=bool(entry.get("scale_frac")), label_rows=labels)
+                half=bool(entry.get("scale_frac")), label_rows=labels, geo=panel_geometry(s), text_boxes=list(s.text_boxes))
 
 
 TRACERS: dict[str, Callable] = {"hybrid": trace_hybrid, "conventional": trace_conventional}
@@ -259,6 +276,39 @@ def get_mask(store: ProjectStore, name: str):
 def fill_level(settings: dict) -> int:
     """1 traced, 2 retraced, 3 estimated."""
     return FILL_LEVELS.index(settings.get("fill", "retraced")) + 1
+
+
+def load_traced_curve(store: ProjectStore, cid: str, info: dict | None = None, with_mask: bool = True):
+    """The stored stage-B trace of one curve, sorted by depth: (depth, value, source, per, ctx).
+    value and source are copies (apply_fixes changes them in place). per = the per-sample arrays (fill, x, prow);
+    ctx = what apply_fixes needs to re-trace anchors and apply wrap marks (the track image mask, panel rows, x, scale);
+    with_mask=False leaves the (large) track image mask out until it is needed."""
+    if info is None:
+        info = store.curve(cid)["info"]
+    d = store.get_array(f"B/{cid}/depth"); v = store.get_array(f"B/{cid}/value").copy()
+    src = store.get_array(f"B/{cid}/source").copy()
+    n = len(d); o = np.argsort(d); d, v, src = d[o], v[o], src[o]
+    per = {k: store.get_array(f"B/{cid}/{k}") for k in ("fill", "x", "prow") if store.has_array(f"B/{cid}/{k}")}
+    per = {k: a[o] for k, a in per.items() if len(a) == n}
+    ctx = dict(clean=get_mask(store, f"B/{cid}/clean") if with_mask else None, prow=per.get("prow"), x=per.get("x"),
+               scale=info.get("panel_scale"), width=info.get("panel_width"))
+    return d, v, src, per, ctx
+
+
+def fill_traced_gaps(v: np.ndarray, src: np.ndarray, per: dict, settings: dict) -> None:
+    """Level 2 of the fill: the image re-trace of the gaps between confident ends, in place."""
+    if fill_level(settings) >= 2 and "fill" in per:
+        m = ~np.isfinite(v) & np.isfinite(per["fill"])
+        v[m] = per["fill"][m]; src[m] = SOURCE_RETRACED
+
+
+def build_curve(store: ProjectStore, cid: str, info: dict | None, name: str, settings: dict, fixes: bool = True):
+    """One traced curve as stage C sees it, sorted by depth: (depth, value, source, fixes_info). The gaps are filled per the
+    fill level and, when fixes=True, the hand fixes are applied."""
+    d, v, src, per, ctx = load_traced_curve(store, cid, info)
+    fill_traced_gaps(v, src, per, settings)
+    fx = apply_fixes(store, name, d, v, src, ctx) if fixes else dict(pending_anchors=0, retraced_anchors=0, wrap_marks=0, voids=[])
+    return d, v, src, fx
 
 
 def apply_fixes(store: ProjectStore, curve: str, depth: np.ndarray, value: np.ndarray, source: np.ndarray,
@@ -572,7 +622,8 @@ class Project:
                 if c.get("section") not in (None, s["id"]):
                     continue
                 key = f"{s['id']}/{c['name']}"
-                items.append((key, (s["id"], c), _sig(c, S["trace_method"], self._done_sig("A2", s["id"]), cr.RULES_VERSION)))
+                items.append((key, (s["id"], c), _sig(c, S["trace_method"], self._done_sig("A2", s["id"]), cr.RULES_VERSION,
+                                                      *([] if S.get("text_bridge", True) else ["no text bridge"]))))
         tracer = TRACERS[S["trace_method"]]
 
         def work(key, payload):
@@ -613,9 +664,16 @@ class Project:
                     self.store.put_array(f"B/{key}/fill", fill)
                 if R.get("clean") is not None:
                     put_mask(self.store, f"B/{key}/clean", R["clean"])
+                if R.get("panel") is not None:                                      # the picture under the curve in the editor
+                    from .panel_layers import save_panel_images
+                    save_panel_images(self.store, key, R["panel"], R.get("geo"))
                 extra = dict(panel_scale=R["panel_scale"], panel_width=int(np.asarray(R["clean"]).shape[1])) if R.get("panel_scale") else {}
+                if R.get("geo"):
+                    extra["panel_geo"] = {k: R["geo"][k] for k in ("kind", "row0", "step", "width")}
                 # one dict: curve-map columns, then the traced results (a curve map row may carry columns such
                 # as section, n or notes; the section is the row's own sid, the traced results win)
+                if R.get("text_boxes"):
+                    extra["text_boxes"] = text_boxes_info(R["text_boxes"])
                 info = {**{k: x for k, x in c.items() if k not in ("name", "section")}, **extra, "n": int(len(d)),
                         "traced": int(ok.sum()), "depth_top": float(np.nanmin(d)) if len(d) else None,
                         "depth_bottom": float(np.nanmax(d)) if len(d) else None, "notes": notes}
@@ -637,18 +695,8 @@ class Project:
         def work(cid, c):
             from pylogdigitizer.las_export import resample
             info = c.get("info") or c
-            d = self.store.get_array(f"B/{cid}/depth"); v = self.store.get_array(f"B/{cid}/value").copy()
-            src = self.store.get_array(f"B/{cid}/source").copy()
-            n = len(d); o = np.argsort(d); d, v, src = d[o], v[o], src[o]
-            per = {k: self.store.get_array(f"B/{cid}/{k}") for k in ("fill", "x", "prow") if self.store.has_array(f"B/{cid}/{k}")}
-            per = {k: a[o] for k, a in per.items() if len(a) == n}
             level = fill_level(S)
-            if level >= 2 and "fill" in per:          # level 2: image re-trace of the gaps between confident ends
-                m = ~np.isfinite(v) & np.isfinite(per["fill"])
-                v[m] = per["fill"][m]; src[m] = SOURCE_RETRACED
-            ctx = dict(clean=get_mask(self.store, f"B/{cid}/clean"), prow=per.get("prow"), x=per.get("x"),
-                       scale=info.get("panel_scale"), width=info.get("panel_width"))
-            fx = apply_fixes(self.store, c["name"], d, v, src, ctx)
+            d, v, src, fx = build_curve(self.store, cid, info, c["name"], S)
             if np.isfinite(v).sum() < 2:
                 return "failed", dict(error="fewer than 2 traced samples")
             g, gv = resample(d, v, S["step_ft"])

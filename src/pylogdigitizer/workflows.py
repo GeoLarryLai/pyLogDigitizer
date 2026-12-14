@@ -776,7 +776,7 @@ def apply_auto_backup(s, cv: dict, auto_backup: bool = True):
 
 def open_color_curve(tif, cv: dict, well: str, trace_kw: dict, edge_px: int = 6, depth_range=None,
                      first_depth=None, label_interval=None, x_range=None, auto_backup: bool = True,
-                     las_path=None, layout: Layout | None = None, skip_empty: bool = True):
+                     las_path=None, layout: Layout | None = None, skip_empty: bool = True, bridge_text: bool = False):
     """AssistedSession for one colour-isolated working image: layout + depth + auto trace.
 
     ``x_range`` is the track's (left, right) x on the original sheet. If the session finds a
@@ -790,6 +790,7 @@ def open_color_curve(tif, cv: dict, well: str, trace_kw: dict, edge_px: int = 6,
     layout is found on the working image itself (on a straightened scan a thickened straight curve
     can look like a track border).
     ``cv['use_hatch']`` (default False) reads hatched off-scale fills as on the black-ink path.
+    bridge_text: the first trace joins the curve across text lying on it (text_over_curve).
     Track-edge columns are excluded (``edge_px``) so the tracer cannot hug a thick
     printed border — without that the path collapses to a constant edge value.
     """
@@ -799,7 +800,7 @@ def open_color_curve(tif, cv: dict, well: str, trace_kw: dict, edge_px: int = 6,
                         backup=cv.get("backup"), wrap_side=cv.get("wrap_side", "right"),
                         use_hatch=bool(cv.get("use_hatch", False)),
                         first_depth=first_depth, label_interval=label_interval, trace_kw=dict(trace_kw),
-                        las_path=las_path)
+                        las_path=las_path, bridge_text=bridge_text)
     s.open()
     if s.L is None and layout is not None and layout.ink.shape == s.ink.shape:
         from dataclasses import replace
@@ -1289,6 +1290,8 @@ def trace_by_lines(curves: list, n_lines: int | None = None, paper_jump: float =
         try:
             s0.auto_trace(); return s0.T
         finally:
+            from pylogdigitizer.memory_release import release_memory
+            release_memory(1.0)
             s0.trace_kw.clear(); s0.trace_kw.update(kw0); s0.T = T0
 
     def off(T):

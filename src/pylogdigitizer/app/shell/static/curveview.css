@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 Larry Syu-Heng Lai */
+/* curveview: the curve view shared by the curve editor and the app's Trace & fix step */
+.cv-plot{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair;touch-action:none} .cv-plot.busy{cursor:progress}
+.cv-strip{position:absolute;top:58px;right:10px;height:calc(100% - 104px);width:60px;border:1px solid var(--line);border-radius:6px;background:#fff}
+.cv-top{position:absolute;top:8px;left:8px;right:84px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;pointer-events:none}
+.cv-top>*{pointer-events:auto} .cv-slot{display:flex;gap:5px;flex-wrap:wrap}
+.cv-base{display:flex;gap:2px;background:#fff;border:1px solid var(--line);border-radius:999px;padding:2px}
+.cv-base button{padding:2px 9px;border:0;border-radius:999px;background:transparent;font-size:12px} .cv-base button.on{background:var(--accent);color:#fff;font-weight:600} .cv-base button:disabled{opacity:.35}
+.cv-op{width:80px}
+.cv-foot{position:absolute;left:58px;right:84px;bottom:8px;display:flex;gap:8px;align-items:center}
+.cv-foot input[type=range]{flex:1;min-width:60px} .cv-foot input[type=number]{width:68px} .cv-zsl{max-width:160px}
+.cv-hover{position:absolute;left:64px;bottom:34px;font-size:11px;color:var(--mute);pointer-events:none}
+.cv-tools{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px} .cv-tools button{padding:4px 10px;border-radius:8px} .cv-tools button i{font-style:normal;margin-right:5px}
+.cv-tools button.on{background:#fff7d6;border-color:var(--warn);font-weight:600}
+.cv-next{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin:0 0 10px;font-size:12.5px}
+.cv-next label{display:flex;gap:5px;align-items:center} .cv-next input[type=number]{width:60px}
+.cv-seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden} .cv-seg button{border:0;border-radius:0;padding:3px 10px} .cv-seg button.on{background:var(--accent);color:#fff}

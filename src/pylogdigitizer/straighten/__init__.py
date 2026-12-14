@@ -341,15 +341,16 @@ def warp(img: np.ndarray, lat: Lattice) -> np.ndarray:
     return gr.rectify_image(img, lat, lat.shape)
 
 
-def straighten_file(src, dst, lat: Lattice, even_depth: bool = True, even_info: dict | None = None) -> Path:
+def straighten_file(src, dst, lat: Lattice, even_depth: bool = True, even_info: dict | None = None, rows_out: dict | None = None) -> Path:
     """Write the straightened copy of scan ``src`` to ``dst`` (TIFF; 1-bit scans stay 1-bit).
     ``even_depth``: also space the depth lines evenly (:func:`even_rows_map`; on by default).
-    If ``even_info`` is a dict, it is filled with the :func:`even_rows_map` info (or emptied)."""
+    If ``even_info`` is a dict, it is filled with the :func:`even_rows_map` info (or emptied).
+    rows_out (a dict) gets the source row of every output row as rows_out["rows"] (None when no row moved)."""
     from PIL import Image
     from pylogdigitizer.scan_io import load_ink, load_rgb, load_scan, copy_dpi
     Image.MAX_IMAGE_PIXELS = None
     im = Image.open(src); mode = im.mode       # pixels come from scan_io: the 300 dpi working frame
-    info = {}
+    info = {}; m = None
     if mode == "1":
         a = warp(load_ink(src), lat)
         if even_depth:
@@ -368,6 +369,8 @@ def straighten_file(src, dst, lat: Lattice, even_depth: bool = True, even_info: 
     out.save(dst, **kw)
     if even_info is not None:
         even_info.clear(); even_info.update(info)
+    if rows_out is not None:
+        rows_out["rows"] = m
     return dst
 
 

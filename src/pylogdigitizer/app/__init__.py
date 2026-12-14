@@ -64,7 +64,13 @@ def main(argv: list[str] | None = None) -> int:
     except ImportError:
         print("The app needs FastAPI and uvicorn: pip install fastapi uvicorn"); return 1
     from pylogdigitizer.app.shell import serve
-    serve(create_app(a.project), "pyLogDigitizer", a.port, not a.no_browser)
+    app = create_app(a.project)
+    try:
+        serve(app, "pyLogDigitizer", a.port, not a.no_browser)
+    finally:
+        cv = getattr(app.state, "cv_app", None)
+        if cv is not None:
+            cv.state.close_editor()
     return 0
 
 

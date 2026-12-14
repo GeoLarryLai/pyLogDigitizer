@@ -60,7 +60,8 @@ class AssistedSession:
                  scale=(0.0, 150.0), scale_type: str = "linear", backup=None, wrap_side: str = "right",
                  use_hatch: bool = False, first_depth: float | None = None, label_interval: float | None = None,
                  use_ocr: bool = True, auto_layout: bool = True, x_range=None, rows=None, trace_kw: dict | None = None,
-                 cost_mode: str | None = None, ml_model=None, ml_model_path=None, ml_weight: float | None = None):
+                 cost_mode: str | None = None, ml_model=None, ml_model_path=None, ml_weight: float | None = None,
+                 bridge_text: bool = False):
         self.scan_path = str(scan_path); self.curve = curve; self.well = well or Path(scan_path).parent.name
         self.las_path = str(las_path) if las_path else None
         self.track = track; self.first_depth = first_depth; self.label_interval = label_interval
@@ -103,6 +104,8 @@ class AssistedSession:
         self.change_log: list[dict] = []
         self.stroke_radius_px = 6.0; self.stroke_weight = 1.0
         self._undo: list[tuple[str, dict]] = []; self._spots = None
+        # text over the curve (text_over_curve): the first automatic trace joins the curve across each text box
+        self.bridge_text = bool(bridge_text); self.text_boxes: list[dict] = []; self._text_cache = None
 
     # ------------------------------------------------------------------ open / layout
     def open(self, progress=None) -> "AssistedSession":
@@ -508,6 +511,7 @@ class AssistedSession:
         if "cost" in self.T:
             self.T["cost0"] = self.T["cost"].copy()
         self.excluded_ids = []
+        self.text_boxes = []
         self.anchors = sorted(anc)
         self.excluded = []; self._spots = None
         self.strokes = [[(float(r), float(x)) for r, x in st] for st in (strokes or []) if len(st) >= 2]
@@ -523,8 +527,149 @@ class AssistedSession:
         if hybrid and nc <= 1 and "cost" in self.T:
             from pylogdigitizer.hybrid_trace import apply_hybrid
             self.hybrid_stats = apply_hybrid(self)
+        if self.bridge_text and nc <= 1 and not (anc or self.strokes or self.excluded) and "cost" in self.T:
+            try:
+                self.bridge_text_over_curve()
+            except Exception as e:             # the text join is an extra: the trace as it was stays
+                self.errors["text_bridge"] = f"{type(e).__name__}: {e}"
         self.history.append("auto_trace")
         return self
+
+    def _x_by_panel_row(self, nulls: bool = True) -> np.ndarray:
+        """The trace column of every panel row (NaN where there is no trace; nulls=False: null rows count as traced)."""
+        T = self.T; H = int(np.asarray(self.pan).shape[0])
+        x = np.asarray(T["x"], float).copy()
+        if nulls and T.get("null") is not None:
+            x[np.asarray(T["null"], bool)[:len(x)]] = np.nan
+        pr = np.asarray(T["rows"], float) - float(T["row0"]); out = np.full(H, np.nan); ok = np.isfinite(x)
+        if ok.sum() > 1:
+            i = np.arange(H); lo, hi = pr[ok].min(), pr[ok].max()
+            out = np.interp(i, pr[ok], x[ok], left=np.nan, right=np.nan); out[(i < lo) | (i > hi)] = np.nan
+        return out
+
+    def bridge_text_over_curve(self, margin_rows: int = 6) -> list[dict]:
+        """First automatic trace only: text over the curve (printed or handwritten, found by OCR) is not curve ink.
+        Inside every accepted box only the glyph pixels are read as paper (ink that is not continuous with the curve entering
+        and leaving the box); the curve's own ink stays and is traced. Where glyph and curve ink are merged, the few rows of
+        contact are joined like a gap. The stored panel and cost stay as they were, so later retraces and manual edits may
+        trace through the text. The joined spans (not the whole boxes) are in text_boxes."""
+        from pylogdigitizer import text_over_curve as toc
+        T = self.T; self.text_boxes = []
+        tp = T.get("traced_panel"); ink = tp if tp is not None else self.pan
+        if ink is None or not toc.available():
+            return []
+        x_rows = self._x_by_panel_row()
+        cache = self._text_cache
+        if cache is not None and cache[0] is ink:
+            found = cache[1]
+        else:
+            found = toc.find_text_boxes(ink, x_rows); self._text_cache = (ink, found)
+        boxes = toc.through_trace(found, x_rows)
+        if not boxes:
+            return []
+        cost, r0, h = T["cost"], T["row0"], len(T["path_padded"])
+        panels = [ink] + ([self.pan] if self.pan is not None and self.pan is not ink else [])
+        saved = []
+        fy, fx, pad = T["fy"], T["fx"], T["pad"]
+        def blank(arr, sl, mask, val):
+            sub = arr[sl]; saved.append((arr, sl, sub.copy()))
+            if mask is None:
+                arr[sl] = val
+            else:
+                sub[mask] = val
+        def paper(a):
+            return False if a.dtype == bool else (255 if a.max() > 1 else 0)
+        def apply(st, mask):           # read these pixels of the box (box coordinates) as paper for the next re-trace
+            import cv2
+            d = st["d"]; new = mask & ~st["gone"]
+            if not new.any():
+                return
+            st["gone"] |= new
+            for pn in panels:
+                blank(pn, (slice(d["r0"], d["r1"] + 1), slice(d["x0"], d["x1"] + 1)), new, paper(pn))
+            ia, ib = self._dp(r0 + d["r0"]), self._dp(r0 + d["r1"])
+            ja = int(max(0, self._dpx(d["x0"]))); jb = int(np.ceil(self._dpx(d["x1"])))
+            big = max(fy, fx)
+            nm = cv2.dilate(new.astype(np.uint8), np.ones((int(np.ceil(big)),) * 2, np.uint8)).astype(bool) if big > 1.5 else new
+            pr = np.clip(((np.arange(ia, ib + 1) + 0.5) * fy).astype(int) - d["r0"], 0, new.shape[0] - 1)
+            pc = np.clip(np.round((np.arange(ja, jb + 1) - pad) * fx).astype(int) - d["x0"], 0, new.shape[1] - 1)
+            blank(cost, (slice(ia, ib + 1), slice(ja, jb + 1)), nm[np.ix_(pr, pc)], 1.0)
+        def start(d):
+            hh, ww = d["r1"] - d["r0"] + 1, d["x1"] - d["x0"] + 1
+            st = dict(d=d, gone=np.zeros((hh, ww), bool), curve=None, hw=1.0, ranges=[])
+            crop = np.asarray(ink[d["r0"]:d["r1"] + 1, d["x0"]:d["x1"] + 1]).astype(bool)
+            ee = toc.entry_exit(d, x_rows)
+            res = toc.split_glyphs(crop, *ee) if ee else None
+            if res is None:            # the curve's ink cannot be found in the box: the whole box is joined
+                apply(st, np.ones((hh, ww), bool)); st["ranges"] = [(0, hh - 1)]
+            else:
+                st["curve"], st["hw"] = res[1], res[2]; apply(st, res[0])
+            return st
+        try:
+            for g in toc.row_groups(boxes, int(2 * margin_rows * T["fy"])):
+                base = self.T; w0 = None if base.get("wrapped") is None else np.array(base["wrapped"], bool)
+                a = self._dp(r0 + min(d["r0"] for d in g)); b = self._dp(r0 + max(d["r1"] for d in g))
+                old = base["path_padded"]; cap = min(b + 300, h - 1)
+                def retrace():
+                    # the old path left the curve inside the text and needs some rows to get back: re-trace on with a free end
+                    # until the new path meets the old one (8 rows together), keep the old path from there on
+                    P = self._span_path(old.copy(), max(a - margin_rows, 0), cap, pin_end=False)
+                    tail = (P[b + 1:cap + 1] == old[b + 1:cap + 1]).astype(int)
+                    same = np.flatnonzero(np.convolve(tail, np.ones(8, int), "valid") == 8) if len(tail) >= 8 else []
+                    hi = b + 1 + int(same[0]) if len(same) else cap
+                    P[hi + 1:] = old[hi + 1:]
+                    self._set_path(P); self.T["cost"] = cost
+                    self._keep_outside(base, a, hi)
+                    T2 = self.T; rows = np.asarray(T2["rows"], float)
+                    dpk = np.clip(np.round((rows - T2["row0"]) / T2["fy"] - 0.5).astype(int), 0, h - 1)
+                    m = (dpk >= a) & (dpk <= hi)     # the bridge is a join, not a gap: these rows keep their earlier null state
+                    if base.get("null") is not None and T2.get("null") is not None and len(base["null"]) == len(T2["null"]):
+                        nul = np.asarray(T2["null"], bool).copy(); nul[m] = np.asarray(base["null"], bool)[m]; T2["null"] = nul
+                    return dpk
+                states = [start(d) for d in g]
+                dpk = retrace()
+                if any(st["curve"] is not None for st in states):     # glyph ink stuck to the curve: join those rows, drop the rest
+                    xr = self._x_by_panel_row(nulls=False); more = False
+                    for st in states:
+                        if st["curve"] is None:
+                            continue
+                        d = st["d"]
+                        gl, rg = toc.spurs(st["curve"], xr[d["r0"]:d["r1"] + 1] - d["x0"], st["hw"])
+                        if gl is None:
+                            continue
+                        st["ranges"] = rg; full = gl.copy()
+                        for ra, rb in rg:
+                            full[ra:rb + 1, :] = True
+                        apply(st, full); more = more or bool((full & ~st["gone"]).any()) or bool(full.any())
+                    if more:
+                        self.T = base
+                        if w0 is not None:
+                            base["wrapped"] = w0.copy()
+                        dpk = retrace()
+                T2 = self.T; n = len(dpk)
+                br = np.zeros(n, bool) if T2.get("text_bridged") is None else np.asarray(T2["text_bridged"], bool).copy()
+                oi = None if T2.get("on_ink") is None or len(T2["on_ink"]) != n else np.asarray(T2["on_ink"], bool).copy()
+                for st in states:
+                    d = st["d"]
+                    for ra, rb in st["ranges"]:      # read as joined, never as off the ink (apply_off_ink_null keeps bridged rows)
+                        sel = (dpk >= self._dp(r0 + d["r0"] + ra)) & (dpk <= self._dp(r0 + d["r0"] + rb))
+                        br[sel] = True
+                        if oi is not None:
+                            oi[sel] = True
+                        cols = np.flatnonzero(st["curve"][ra:rb + 1].any(0)) if st["curve"] is not None else []
+                        xa, xb = (d["x0"] + int(cols[0]) - 2, d["x0"] + int(cols[-1]) + 2) if len(cols) else (d["x0"], d["x1"])
+                        self.text_boxes.append(dict(r0=d["r0"] + ra, r1=d["r0"] + rb, x0=max(d["x0"], xa), x1=min(d["x1"], xb), conf=d["conf"]))
+                T2["text_bridged"] = br
+                if oi is not None:
+                    T2["on_ink"] = oi
+                self._update_values(recheck=False)
+        finally:
+            for arr, sl, crop in reversed(saved):
+                arr[sl] = crop
+            if self.T is not None:
+                self.T["cost"] = cost
+        self.T.pop("_hatch_rows", None); self._update_values(recheck=False)       # read again on the unblanked panel
+        return self.text_boxes
 
     def _clip_sheet_intervals(self, intervals) -> list[tuple[float, float]]:
         r0, r1 = (float(v) for v in self.section["rows"])
@@ -884,6 +1029,10 @@ class AssistedSession:
         self._set_path(P)
         self._keep_outside(base, a, b)
         T = self.T
+        if T.get("text_bridged") is not None:       # an edit may trace through text: the rows it re-traces are read on the ink again
+            rows = np.asarray(T["rows"], float); h = len(T["path_padded"])
+            dpk = np.clip(np.round((rows - T["row0"]) / T["fy"] - 0.5).astype(int), 0, h - 1)
+            T["text_bridged"] = np.asarray(T["text_bridged"], bool) & ~((dpk >= a) & (dpk <= b))
         self.last_retrace = dict(dp_rows=(int(a), int(b)), sheet_rows=(float(T["rows"][a]), float(T["rows"][b])))
 
     def _keep_outside(self, base, a: int, b: int):
@@ -915,14 +1064,15 @@ class AssistedSession:
         self._set_path(P)
         self._null_outside_present(); self._update_values()
 
-    def _span_path(self, P, a: int, b: int, trace_fn=None):
-        """The path P with DP rows a..b re-traced (anchors and drawn-fix ends are hard waypoints)."""
+    def _span_path(self, P, a: int, b: int, trace_fn=None, pin_end: bool = True):
+        """The path P with DP rows a..b re-traced (anchors and drawn-fix ends are hard waypoints; the end row is
+        pinned to the current path unless pin_end is False)."""
         T = self.T; h = len(P)
         ends = [p for st in self.strokes for p in (st[0], st[-1])]    # drawn fixes: the path joins their ends
         cons = [(self._dp(r) - a, self._dpx(x)) for r, x in ends + list(self.anchors) if a <= self._dp(r) <= b]
         if a > 0 and not any(c[0] == 0 for c in cons):
             cons.append((0, float(P[a])))
-        if b < h - 1 and not any(c[0] == b - a for c in cons):
+        if pin_end and b < h - 1 and not any(c[0] == b - a for c in cons):
             cons.append((b - a, float(P[b])))
         p = T["params"]
         labs = T["labels"][a:b + 1] if T.get("labels") is not None else None
@@ -952,7 +1102,7 @@ class AssistedSession:
                 if 0 <= k < len(N["x"]):
                     N["x"][k] = xv; N["null"][k] = False
         for k_extra in ("prob_map", "ml_conf", "cost_conv", "cost_mode", "_v61", "_rel_x", "_hatch_rows", "_hatch_rows_key", "wrapped",
-                        "traced_panel", "depth_line_rows", "grid_cols", "presence", "present_intervals", "_presence_stitched"):
+                        "traced_panel", "depth_line_rows", "grid_cols", "presence", "present_intervals", "_presence_stitched", "text_bridged"):
             if k_extra in T:
                 N[k_extra] = T[k_extra]
         N.update(labels=T["labels"], params=T["params"], cost0=T.get("cost0", T["cost"])); self.T = N
@@ -974,6 +1124,10 @@ class AssistedSession:
                 m |= (rows >= r0) & (rows <= r1)
             self.T["wrapped"] = np.asarray(self.T["wrapped"], bool) & ~m
         from pylogdigitizer.curve_tracing import apply_off_ink_null
+        tb = self.T.get("text_bridged")
+        if tb is not None:                        # rows joined across text are read as joined, not as off the ink
+            n = len(self.T["x"]); br = np.zeros(n, bool) if self.T.get("bridged") is None else np.asarray(self.T["bridged"], bool)[:n].copy()
+            br[:len(tb)] |= np.asarray(tb, bool)[:n]; self.T["bridged"] = br
         if recheck:
             apply_off_ink_null(self.T)
         self.values, self.wraps = wf.trace_to_values(self.pan, self.T, self.width, (s["left"], s["right"]), s["type"],

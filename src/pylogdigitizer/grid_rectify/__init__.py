@@ -263,6 +263,9 @@ def rectify_panel(pan: np.ndarray, min_lines: int = 3, **kw):
 
 
 # ----------------------------------------------------------------------------- resampling
+_MAP_BLOCK = 256
+
+
 def rectify_image(img: np.ndarray, lat: Lattice, out_shape: tuple[int, int] | None = None,
                   window: tuple[int, int, int, int] | None = None, order: int = 1,
                   chunk: int = 8000) -> np.ndarray:
@@ -276,13 +279,19 @@ def rectify_image(img: np.ndarray, lat: Lattice, out_shape: tuple[int, int] | No
     out = np.empty((r1 - r0, c1 - c0), np.uint8)
     for a in range(r0, r1, chunk):        # cv2.remap needs < 32767 rows: chunk with a source slab
         b = min(r1, a + chunk)
-        vv, uu = np.mgrid[a:b, c0:c1].astype(np.float32)
-        mx, my = lat.to_sheet(uu, vv)
+        mx = np.empty((b - a, c1 - c0), np.float32); my = np.empty((b - a, c1 - c0), np.float64)
+        for k in range(0, b - a, _MAP_BLOCK):          # the map in small row blocks: same numbers, far smaller temporaries
+            k1 = min(b - a, k + _MAP_BLOCK)
+            vv, uu = np.mgrid[a + k:a + k1, c0:c1].astype(np.float32)
+            mx[k:k1], my[k:k1] = lat.to_sheet(uu, vv)
         s0 = int(max(0, np.floor(my.min()) - 2)); s1 = int(min(src.shape[0], np.ceil(my.max()) + 3))
         if s1 <= s0:
             out[a - r0:b - r0] = bv; continue
-        out[a - r0:b - r0] = cv2.remap(src[s0:s1], mx.astype(np.float32), (my - s0).astype(np.float32),
-                                       cv2.INTER_LINEAR if order else cv2.INTER_NEAREST,
+        rel = np.empty(my.shape, np.float32)
+        for k in range(0, b - a, _MAP_BLOCK):
+            rel[k:k + _MAP_BLOCK] = my[k:k + _MAP_BLOCK] - s0
+        del my
+        out[a - r0:b - r0] = cv2.remap(src[s0:s1], mx, rel, cv2.INTER_LINEAR if order else cv2.INTER_NEAREST,
                                        borderMode=cv2.BORDER_CONSTANT, borderValue=bv)
     return out > 127 if img.dtype == bool else out
 

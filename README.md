@@ -161,6 +161,24 @@ pylogdigitizer project W1.pld --status
 
 Review and edit the proposed curve list (names and scales) before passing it back; tracing starts only after it is confirmed (or add `--confirm` to accept it as it is). Each curve gets a quality-control (QC) score and grade, with the worst places listed first for review in the app. Settings, hand-edited curve lists and review flags saved by an older notebook editor next to the traces are carried into the project file when the scan is added.
 
+## Batch and curve editor
+
+To digitize many wells in one go, point the batch command at a folder of scans (one scan per well, the file name is the well name):
+
+```bash
+pylogdigitizer batch <scan-folder> [--wells …] [--out …] [--redo] [--recursive]
+```
+
+Each well gets its own project file and LAS file in `<scan-folder>/digitized` (or the `--out` folder). Wells run one at a time, a well that fails is logged and the run goes on, and wells that are already done are skipped unless you add `--redo`. `--recursive` also looks in sub-folders.
+
+Then check and correct the traced curves in the curve editor, a separate local browser app:
+
+```bash
+pylogdigitizer-editor <data-folder>
+```
+
+It lists every well project (`.pld`) in the folder and shows one curve at a time over the scan. Choose the layer underneath (the scan as printed, straightened, or grid removed), add dots, voids or wraps where the trace is wrong, and press **Save and update LAS**. Every edit is kept in the project file, and the edited LAS file is written to `edited_las/` in the data folder. The main app's **Trace & fix** tab uses the same view. Text written on a curve is left out of the first automatic trace (blue marks where the trace joins across it), and your own dots may trace through it.
+
 ## Notebooks
 
 | Notebook | What it shows |

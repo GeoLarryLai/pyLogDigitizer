@@ -18,8 +18,12 @@ class Job:
     error: str | None = None
     t0: float = field(default_factory=time.time)
     t1: float | None = None
+    _freed: float = field(default_factory=time.time, repr=False)
 
     def progress(self, n: int, N: int | None = None, message: str | None = None) -> None:
+        if int(n) != self.n and time.time() - self._freed > 2.0:        # between steps: give freed memory back (peaks do not pile up)
+            from pylogdigitizer.memory_release import release_memory
+            release_memory(); self._freed = time.time()
         self.n = int(n)
         if N is not None:
             self.N = max(1, int(N))
@@ -59,6 +63,8 @@ class JobRunner:
                     traceback.print_exc()
             finally:
                 job.t1 = time.time()
+                from pylogdigitizer.memory_release import release_memory
+                release_memory()
         if sync:
             body()
         else:

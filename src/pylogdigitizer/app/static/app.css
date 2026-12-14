@@ -6,7 +6,6 @@
 #fig.small{bottom:auto;height:auto;width:380px}
 #fig svg text{font:10.5px -apple-system,system-ui,sans-serif;fill:#333} #fig .ttl{font-weight:600;margin:0 0 4px}
 .swatch{display:inline-block;width:10px;height:3px;vertical-align:middle;margin-right:4px}
-.legend{font-size:11.5px;color:var(--mute);margin:6px 0} .legend span{margin-right:10px;white-space:nowrap}
 .tools{display:grid;grid-template-columns:1fr 1fr;gap:6px} .tools button{text-align:left}
 .list{max-height:150px;overflow:auto;font-size:12px;border:1px solid var(--line);border-radius:6px;padding:4px 6px}
 .list div{display:flex;justify-content:space-between} .list a{color:var(--accent);cursor:pointer;margin-left:6px}
@@ -14,7 +13,6 @@
 table.t.fit{table-layout:fixed;width:100%;font-size:11.5px} table.t.fit input,table.t.fit select{width:100%;box-sizing:border-box;min-width:0;padding:2px 3px}
 table.t.fit th:first-child,table.t.fit td:first-child{width:18px}
 details.more{margin:8px 0;border-top:1px solid var(--line);padding-top:4px} details.more summary{cursor:pointer;color:var(--mute);font-weight:600}
-.meter{display:flex;align-items:flex-end;gap:3px;height:36px;margin:2px 0 6px} .meter i{display:block;width:10px;border-radius:2px} #chkCard .q{margin:6px 0 8px;font-size:14px}
 
 /* Package identity and credits, outside the workflow and help/progress bar. */
 body{grid-template-areas:"top top top" "rail main side" "bar bar bar" "credits credits credits";grid-template-rows:44px minmax(0,1fr) 30px minmax(34px,auto)}
@@ -55,7 +53,6 @@ body[data-step=save]{--accent:#16a34a;--accent-d:#15803d} body[data-step=prepare
 #main[data-step=tracks] #viewer,#main[data-step=curves] #viewer,#main[data-step=trace] #viewer,#main[data-step=fix] #viewer{filter:grayscale(1)}
 #tabBadge{position:absolute;bottom:12px;right:14px;z-index:5;background:var(--accent);color:#fff;font-weight:600;font-size:12px;padding:3px 12px;border-radius:999px;box-shadow:0 2px 8px rgba(0,0,0,.15);pointer-events:none}
 #tabBadge:empty{display:none}
-#lyState{position:absolute;left:10px;bottom:10px;z-index:5;background:rgba(15,23,42,.82);color:#fff;font-size:12px;padding:4px 10px;border-radius:6px;pointer-events:none}
 /* layer toggles as pills, each lit in its own colour when on */
 #layers label{padding:2px 9px;border:1px solid var(--line);border-radius:999px;background:#fff}
 #layers label:has(#lyScan:checked){background:#e5e7eb;border-color:#9ca3af}
@@ -92,15 +89,5 @@ details.dd .ddl{max-height:220px;overflow:auto;margin-top:4px} details.dd label{
 #sgStages{flex-wrap:wrap}
 #sgStages button{font-size:12px;padding:4px 8px}
 /* Trace & fix: tool panel on the left, overview strip on the right, colour legend */
-#fixPanel{position:absolute;top:52px;left:10px;bottom:44px;width:232px;z-index:5;overflow:auto;background:rgba(255,255,255,.96);border:1px solid var(--line);border-radius:10px;padding:8px 10px;box-shadow:0 4px 16px rgba(0,0,0,.08);font-size:12.5px}
-#fixPanel h3{margin:10px 0 4px;font-size:12.5px} #fixPanel h3:first-child{margin-top:0}
-#fixPanel .tools.col{display:flex;flex-direction:column;gap:2px} #fixPanel .tools.col button.tool{width:100%;text-align:left}
-#fixPanel .tip{color:#64748b;font-size:11.5px;margin:0 0 4px 4px}
-#fixPanel .list div{cursor:pointer;padding:2px 4px;border-radius:4px} #fixPanel .list div.sel,#fxList div.sel{background:#fef3c7}
-#strip{position:absolute;top:52px;right:10px;bottom:44px;width:64px;z-index:5;background:rgba(255,255,255,.94);border:1px solid var(--line);border-radius:8px;cursor:pointer}
-.legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px} .legend i{display:inline-block;width:18px;height:4px;margin-right:5px;vertical-align:middle;border-radius:2px}
-.legend i.dot{height:0;border-top:2px dotted;background:none}
-#fxList div{display:flex;align-items:center;gap:6px;cursor:pointer} #fxList div span:last-child{margin-left:auto}
-#fxList .chip,.legend .chip{width:10px;height:10px;border-radius:50%;display:inline-block}
-#main.fixing #lyState{left:252px}
-#top #redoBtn,#top #clearBtn,#top #resetBtn{margin-left:4px}
+#top #redoBtn,#top #clearBtn{margin-left:4px}
+#cvHost{position:absolute;inset:0;z-index:20;background:#fff}

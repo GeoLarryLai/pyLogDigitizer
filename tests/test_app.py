@@ -89,9 +89,6 @@ def test_undo_and_resets(app_sid):
     assert c.post(f"/app/api/{sid}/undo").json()["calibration"]["scale"]["right"] == 150
     assert c.post(f"/core/api/sessions/{sid}/exclude", json={"row": 1500, "x": float(xb(1500))}).status_code == 200
     assert c.post(f"/app/api/{sid}/undo").json()["n_excluded"] == 0
-    assert wait(c, c.post(f"/app/api/{sid}/trace/reset"))["state"] == "done"
-    assert c.get(f"/app/api/{sid}/state").json()["n_anchors"] == 0
-    assert c.post(f"/app/api/{sid}/undo").json()["n_anchors"] == n                       # reset itself is undoable
     h = c.post(f"/app/api/{sid}/header/revert").json(); assert h["rows"] == [] and h["choice"] is None
     assert c.post(f"/app/api/{sid}/undo").json()["sid"] == sid
     assert c.get(f"/app/api/{sid}/header").json()["rows"][0]["mnemonic"] == "GR"
@@ -208,30 +205,6 @@ def test_equivalence_with_notebook_line_styles(tmp_path):
     assert np.array_equal(csv[:, 0], g) and np.array_equal(csv[:, 1], v, equal_nan=True)
     L = read_las(tmp_path / "USA_A_16_4342_crop_3260-4770.las")
     assert {"GR", "CALI"} <= set(L.keys())
-
-
-def test_guided_fix_routes(app_sid):
-    c, sid, _ = app_sid
-    st = c.get(f"/app/api/{sid}/state").json(); n = st["n_anchors"]; k = 2   # existing pins at 300/1500/2700
-    r = c.post(f"/app/api/{sid}/fix/pin", json={"row": 2100, "x": 100, "snap": True}).json()
-    assert r["n_anchors"] == n + 1 and r["ms"] >= 0 and r["progress"]["last"]["action"] == "pin"
-    r = c.post(f"/app/api/{sid}/fix/move", json={"index": k, "row": 2200, "x": 100}).json(); assert r["n_anchors"] == n + 1
-    r = c.post(f"/app/api/{sid}/fix/node", json={"row": 1000, "x": 100, "radius": 50}).json()
-    assert r["ms"] < 500 and r["undo"][-1] == "node"
-    c.post(f"/app/api/{sid}/undo")
-    r = c.post(f"/app/api/{sid}/fix/stroke", json={"points": [[400, 100], [500, 110], [600, 120]]}).json()
-    assert r["n_strokes"] == 1
-    assert c.post(f"/app/api/{sid}/fix/stroke", json={"points": [[1, 1]]}).status_code == 400
-    assert c.get(f"/app/api/{sid}/fix/progress").json()["last"]["action"] == "stroke"
-    ch = c.get(f"/app/api/{sid}/checks").json(); assert "spots" in ch and "disagree" in ch
-    if ch["spots"]:
-        a = c.post(f"/app/api/{sid}/checks/answer", json={"id": ch["spots"][0]["id"], "choice": "skip"}).json()
-        assert a["decisions"][-1]["choice"] == "skip"
-        c.post(f"/app/api/{sid}/undo")
-    assert c.post(f"/app/api/{sid}/undo").json()["n_strokes"] == 0
-    assert c.post(f"/app/api/{sid}/fix/unpin", json={"index": k}).json()["n_anchors"] == n
-    c.post(f"/app/api/{sid}/undo"); c.post(f"/app/api/{sid}/undo")
-    assert c.post(f"/app/api/{sid}/undo").json()["n_anchors"] == n
 
 
 def test_calibration_editing(app_sid):
@@ -545,44 +518,9 @@ def test_core_api_sessions_still_editable(project):
     assert r.status_code == 200, r.text
 
 
-def test_fixes_remembered_in_project_file_with_redo(app_sid):
-    """Fixes go to the well's .pld (each anchor with its own settings), redo works, and a new session of the
-    same scan gets the remembered fixes back."""
-    from pylogdigitizer.project import open_project
+def test_project_file_and_curve_map(app_sid):
+    """The well's .pld holds the curve map the app confirms."""
     c, sid, root = app_sid
     A = lambda p: f"/app/api/{sid}{p}"
-    r = c.post(A("/fix/pin"), json={"row": 1800, "x": 100, "effect_ft": 3.0}).json(); assert r["remembered"]["added"] >= 1
-    c.post(A("/fix/pin"), json={"row": 900, "x": 100, "effect_ft": 2.0, "method": "drag"})
-    L = c.get(A("/fix/list")).json(); assert any(s["drag"] for s in L["strokes"])
-    i = min(L["anchors"], key=lambda a: abs(a["row"] - 1800))["i"]
-    before = {a["i"]: a["effect_ft"] for a in L["anchors"]}
-    c.post(A("/fix/anchor"), json={"index": i, "effect_ft": 7.5})
-    after = {a["i"]: a["effect_ft"] for a in c.get(A("/fix/list")).json()["anchors"]}
-    assert after[i] == 7.5 and all(after[k] == v for k, v in before.items() if k != i)          # this anchor only
-    c.post(A("/fix/mark"), json={"rows": [2400, 2450], "kind": "no_curve"})
-    c.post(A("/fix/mark"), json={"rows": [2500, 2550], "kind": "wrapped_right"})
-    pld = root / "projects" / "SYN_1.pld"
-    with open_project(pld) as st:
-        an = st.list_anchors("GR"); kinds = {a.kind for a in an}
-        assert {"point", "void", "wrap"} <= kinds and any(a.settings.get("effect_ft") == 7.5 for a in an)
-        assert any(a.settings.get("method") == "drag" for a in an)
-    m = c.get(A("/fix/list")).json()["marks"]; assert len(m) == 2
-    assert len(c.post(A("/fix/mark/delete"), json={"index": 0}).json()["undo"]) >= 1
-    u = c.post(A("/undo")).json(); assert u["undone"] == "remove mark" and u["redo"] == ["remove mark"]
-    assert len(c.get(A("/fix/list")).json()["marks"]) == 2
-    rd = c.post(A("/redo")).json(); assert rd["redone"] == "remove mark" and len(c.get(A("/fix/list")).json()["marks"]) == 1
-    assert c.post(A("/redo")).status_code == 400
-    p = c.get(A("/project")).json(); assert p["stored"] >= 3 and p["path"].startswith("projects") and p["pending"] == 0
-    assert c.post(A("/project/fill"), json={"fill": "estimated"}).json()["fill"] == "estimated"
     assert c.post(A("/project/confirm_map")).json()["curve_map_confirmed"]["n"] >= 1
-    assert "spots" in c.get(A("/project/spots")).json()
-    n_fix = c.get(A("/state")).json()["n_anchors"]
-    j = wait(c, c.post("/app/api/open", json=dict(scan="example_data/SYN_1/syn.tif", well="SYN_1", curve="GR", auto_layout=False,
-                                                  settings=dict(scale=[0, 150], trace_kw={"straight_len": 0}))))
-    sid2 = j["result"]["sid"]; B = lambda p: f"/app/api/{sid2}{p}"
-    wait(c, c.post(B("/section"), json={"box": [0, W], "rows": [0, H]}))                 # same steps as the first session
-    wait(c, c.post(B("/depth"), json={"mode": "labels", "labels": [[0, 1000], [H, 1300]]}))
-    p2 = c.get(B("/project")).json(); assert 1 <= p2["pending"] <= p["stored"]
-    r2 = c.post(B("/project/load_fixes")).json(); assert r2["n_anchors"] >= 1
-    assert c.get(B("/project")).json()["stored"] == p["stored"]                     # applying them again changes nothing stored
-    assert len(c.get(B("/fix/list")).json()["marks"]) == 1 and n_fix >= 1
+    p = c.get(A("/project")).json(); assert p["path"].startswith("projects") and p["exists"] and p["curve_map_confirmed"]

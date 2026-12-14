@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 Larry Syu-Heng Lai
 """Present-interval band editing: each band is retraced on its own; gaps stay NaN."""
-import time
 import numpy as np
 import pytest
-
-fastapi = pytest.importorskip("fastapi")
-from fastapi.testclient import TestClient
 
 H, W = 1200, 200
 # two curve stretches with a blank middle (and no mid-panel header)
@@ -98,58 +94,3 @@ def test_retrace_uses_user_intervals_not_a_whole_section_line(project):
     assert abs(s.present_intervals[0][0] - lower[0]) < 2
     rows = s.T["rows"]
     assert s.T["null"][rows < lower[0] - 1].all()
-
-
-def wait(c, r):
-    assert r.status_code == 200, r.text
-    jid = r.json()["job"]["id"]
-    while (j := c.get(f"/shell/api/jobs/{jid}").json())["state"] == "running":
-        time.sleep(0.05)
-    assert j["state"] == "done", j
-    return j
-
-
-def test_app_band_editing_routes(project):
-    from pylogdigitizer.app import create_app
-    app = create_app(str(project)); app.state.testing = True; app.state.auto_straighten = False
-    c = TestClient(app, base_url="http://127.0.0.1")
-    j = wait(c, c.post("/app/api/open", json=dict(scan="example_data/GAP_1/gap.tif", well="GAP_1", curve="GR",
-                                                  auto_layout=False,
-                                                  settings=dict(scale=[0, 150], trace_kw={"straight_len": 0}))))
-    sid = j["result"]["sid"]
-    assert wait(c, c.post(f"/app/api/{sid}/section", json={"box": [0, W], "rows": [0, H]}))["state"] == "done"
-    assert wait(c, c.post(f"/app/api/{sid}/depth", json={"mode": "labels", "labels": [[0, 1000], [H, 1240]]}))["state"] == "done"
-    p = c.get(f"/app/api/{sid}/present").json()
-    assert len(p["intervals"]) >= 2 and p["user"] is False
-    ov = c.get(f"/app/api/{sid}/traces").json()
-    # traces endpoint wraps overlay; accept either shape
-    bands = ov.get("present_intervals") or (ov.get("overlay") or ov).get("present_intervals") if isinstance(ov, dict) else None
-    # also try the first curve overlay
-    if not bands:
-        # /traces may be a list of curve overlays
-        if isinstance(ov, dict) and "curves" in ov:
-            bands = (ov["curves"] or [{}])[0].get("present_intervals")
-        elif isinstance(ov, list) and ov:
-            bands = ov[0].get("present_intervals")
-    first = p["intervals"][0]
-    mid = (first[0] + first[1]) / 2
-    wait(c, c.post(f"/app/api/{sid}/present/split", json={"row": mid}))
-    p2 = c.get(f"/app/api/{sid}/present").json()
-    assert p2["user"] is True
-    assert len(p2["intervals"]) > len(p["intervals"]) or any(abs(iv[1] - mid) < 3 or abs(iv[0] - mid) < 3 for iv in p2["intervals"])
-    wait(c, c.post(f"/app/api/{sid}/present/merge", json={"row": mid}))
-    wait(c, c.post(f"/app/api/{sid}/present/gap", json={"rows": [first[0] + 10, first[0] + 60]}))
-    p3 = c.get(f"/app/api/{sid}/present").json()
-    # the punched stretch is no longer inside a present band
-    punched = first[0] + 30
-    assert all(not (a < punched < b) for a, b in p3["intervals"])
-    wait(c, c.post(f"/app/api/{sid}/present", json={"intervals": [p["intervals"][-1]]}))
-    p4 = c.get(f"/app/api/{sid}/present").json()
-    assert p4["user"] and len(p4["intervals"]) == 1
-    wait(c, c.post(f"/app/api/{sid}/present/redetect"))
-    p5 = c.get(f"/app/api/{sid}/present").json()
-    assert p5["user"] is False and len(p5["intervals"]) >= 2
-    # retrace_all keeps the gap empty
-    wait(c, c.post(f"/app/api/{sid}/retrace_all"))
-    p6 = c.get(f"/app/api/{sid}/present").json()
-    assert len(p6["intervals"]) >= 2

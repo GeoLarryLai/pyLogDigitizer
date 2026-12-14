@@ -282,7 +282,7 @@ def test_app_tags_models_and_training_save(crooked_app):
     assert c.post(f"/app/api/{sid}/training/save", json={}).json()["saved"] == 0     # nothing fixed yet
     tr = [p for p in c.get(f"/core/api/sessions/{sid}/overlay").json()["trace"] if p[1] is not None]
     r0, x0 = tr[len(tr) // 3][:2]; r1 = tr[len(tr) // 3 + 20][0]
-    assert c.post(f"/app/api/{sid}/fix/stroke", json={"points": [[r0, x0], [r1, x0 + 4], [r0 + 5, x0 + 8], [r1 + 10, x0 + 8]]}).status_code == 200
+    c.app.state.editor.state.sessions[sid].s.add_stroke([(r0, x0), (r1, x0 + 4), (r0 + 5, x0 + 8), (r1 + 10, x0 + 8)])   # one guide stroke on the session
     out = c.post(f"/app/api/{sid}/training/save", json={}).json()
     assert out["saved"] == 1 and out["data"]["line_styles"] == {"dashed": 1}
     meta = json.loads((root / out["folders"][0] / "meta.json").read_text())

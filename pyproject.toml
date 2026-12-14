@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pylogdigitizer"
-version = "0.6.2"
+version = "0.7.0"
 description = "Digitize scanned paper well logs and digital-print PDF logs into LAS files"
 readme = "README-pypi.md"
 requires-python = ">=3.10"
@@ -35,6 +35,7 @@ Issues = "https://github.com/GeoLarryLai/pyLogDigitizer/issues"
 [project.scripts]
 pylogdigitizer = "pylogdigitizer.cli:main"
 pylogdigitizer-app = "pylogdigitizer.app:main"
+pylogdigitizer-editor = "pylogdigitizer.trace_editor_app:main"
 
 [tool.maturin]
 python-source = "src"

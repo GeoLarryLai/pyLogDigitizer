@@ -29,6 +29,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--stages", help="comma-separated stages to run, e.g. A,A2,B (default: all)")
     s.add_argument("--redo", action="store_true", help="run finished items again")
     s.add_argument("--status", action="store_true", help="only show the stage status")
+    s = sub.add_parser("batch", help="digitize every scan of a folder, one well at a time (one <well>.pld each, for pylogdigitizer-editor)")
+    s.add_argument("scan_folder", help="folder with the TIF, TIFF or PDF scans (one scan per well, the file name is the well)")
+    s.add_argument("--wells", nargs="+", help="only these wells (file names without the suffix)")
+    s.add_argument("--out", help="folder for the projects and LAS files (default: <scan-folder>/digitized)")
+    s.add_argument("--redo", action="store_true", help="digitize wells that are already done again")
+    s.add_argument("--recursive", action="store_true", help="also look in sub-folders")
     a = ap.parse_args(argv)
     if a.cmd == "info":
         if a.path.lower().endswith(".las"):
@@ -63,6 +69,9 @@ def main(argv: list[str] | None = None) -> int:
                 with open(a.proposal, "w", encoding="utf-8") as f:
                     json.dump(P.proposed_curve_map(), f, indent=1)
             print(json.dumps(P.status(), indent=1))
+    elif a.cmd == "batch":
+        from pylogdigitizer.project.batch_wells import batch_digitize
+        return 1 if batch_digitize(a.scan_folder, a.out, a.wells, a.redo, a.recursive)["failed"] else 0
     elif a.cmd == "backend":
         from pylogdigitizer.curve_tracing import backend
         print(backend())

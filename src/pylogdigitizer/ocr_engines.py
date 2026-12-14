@@ -103,6 +103,19 @@ def rapid_words(img: np.ndarray, min_conf: float = 30.0) -> list[dict]:
     return out
 
 
+def rapid_lines(img: np.ndarray) -> list[dict]:
+    """Detect + recognise text lines. Returns {text, conf (0-1), x0, y0, x1, y1} per line, in img pixels."""
+    import logging
+    logging.getLogger("RapidOCR").setLevel(logging.ERROR)      # a band without text is normal here
+    r = _rapid()(_rgb(img), use_det=True, use_cls=False, use_rec=True)
+    out = []
+    for box, text, conf in zip(r.boxes if r.boxes is not None else [], r.txts or (), r.scores or ()):
+        if text.strip():
+            xs = [p[0] for p in box]; ys = [p[1] for p in box]
+            out.append(dict(text=str(text), conf=float(conf), x0=min(xs), x1=max(xs), y0=min(ys), y1=max(ys)))
+    return out
+
+
 def rapid_line(img: np.ndarray) -> tuple[str, float]:
     """Recognise one already-cropped text line (no detection). Returns (text, conf 0-1)."""
     r = _rapid()(_rgb(img), use_det=False, use_cls=False, use_rec=True)

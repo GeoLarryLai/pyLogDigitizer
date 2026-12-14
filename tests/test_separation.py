@@ -16,8 +16,12 @@ def sheet():
     v = np.arange(0, H, 0.25); uc = 20 + 380 * (0.5 + 0.3 * np.sin(v / 140))
     curve = np.zeros_like(ink); gr._stamp(curve, uc, v, 4)
     img = np.zeros((H, W), np.uint8)
-    for k in range(0, H, 300):
-        cv2.putText(img, "4350 FT", (40 + (k % 600) // 3, k + 150), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 255, 3)
+    tw = cv2.getTextSize("4350 FT", cv2.FONT_HERSHEY_SIMPLEX, 0.9, 3)[0][0]
+    for k in range(0, H, 300):                  # text beside the curve, close but never touching it
+        rows = (v >= k + 150 - 30) & (v <= k + 150 + 10); lo, hi = uc[rows].min() - 6, uc[rows].max() + 6
+        x0 = lo - 14 - tw if lo - 14 - tw >= 10 else hi + 14
+        cv2.putText(img, "4350 FT", (int(x0), k + 150), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 255, 3)
+    assert not (img > 0)[cv2.dilate(curve.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0].any()   # the sheet itself: text never touches the curve
     cv2.rectangle(img, (250, 900), (380, 1050), 255, -1)
     stamp = np.zeros_like(ink); stamp[895:1056, 245:386] = True
     return ink, curve, img > 0, stamp, v, uc
