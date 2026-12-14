@@ -26,7 +26,7 @@ def save_ink_tif(ink: np.ndarray, path) -> Path:
     """Write a True=ink mask as a black-on-white 1-bit TIFF (what the tracer reads)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(~np.asarray(ink, bool)).save(str(path), compression="group4")
+    Image.fromarray(~np.asarray(ink, bool)).save(str(path), compression="group4", dpi=(300, 300))   # a tag, so reading it back adds no resolution note
     return path
 
 

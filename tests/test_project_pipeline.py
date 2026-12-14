@@ -86,3 +86,23 @@ def test_rules_propose_without_tracing(tmp_path):
         sid = P.store.list_sections()[0]["id"]
         prop = P.store.get_meta(f"proposal/{sid}")
         assert prop is not None and all(c["section"] == sid for c in prop["curves"])
+
+
+def test_stage_b_curve_map_with_section_column(tmp_path, monkeypatch):
+    """A curve map row with a section column (as A2 proposes it) traces only that section and stores the
+    traced results, even when the row also carries result-like columns (n, notes, ...)."""
+    from pylogdigitizer.project import pipeline as pl
+    monkeypatch.setattr(pl, "section_image", lambda store, sid: (pathlib.Path("scan.tif"), (0, 100)))
+    d = np.arange(1000.0, 1010.0, 0.5)
+    with Project(tmp_path / "W.pld", progress=lambda *a: None) as P:
+        monkeypatch.setitem(pl.TRACERS, P.settings["trace_method"],
+                            lambda img, rows, c, S: dict(depth=d, value=np.full(len(d), 50.0), panel=None))
+        for sid in ("s_s1", "s_s2"):
+            P.store.put_section(sid, "scan.tif", 0, 100, triage=dict(selected=True))
+        P.set_curve_map([dict(name="GR", track="track1", left=0, right=150, section="s_s2", n=3, traced=1,
+                              depth_top=1.0, depth_bottom=2.0, notes="old", panel_scale=1, panel_width=1)])
+        res = P.run(["B"])
+        assert res["B"]["done"] == 1 and res["B"]["failed"] == 0, res
+        cur = P.store.list_curves()
+        assert [c["id"] for c in cur] == ["s_s2/GR"] and cur[0]["section"] == "s_s2"
+        assert cur[0]["info"]["n"] == len(d) and cur[0]["info"]["depth_top"] == 1000.0 and "section" not in cur[0]["info"]

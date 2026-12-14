@@ -685,6 +685,12 @@ def install(app, root: Path, runner) -> None:
         N0 = 6
         s = AssistedSession(src, curve=curve, well=well, las_path=las, auto_layout=bool(body.get("auto_layout", True)), **kw)
         s.open(progress=lambda i, n, m: j.progress(i, N0 + 4, m))
+        try:                               # scans without a usable dpi tag are read as 300 dpi: say so
+            from pylogdigitizer.scan_io import scan_resolution
+            if scan_resolution(scan)["note"]:
+                s.errors["resolution_note"] = scan_resolution(scan)["note"]
+        except Exception:
+            pass
         sid = sid or uuid.uuid4().hex[:10]; e = _Entry(s); e.sid = sid; e.undo = UndoStack(); e.redo = UndoStack(); e.base = s
         e.guard = ExportGuard(guard_default / f"{safe_name(s.well, 'well')}_{safe_name(scan.stem, 'scan')}")
         e.app = dict(name="", scan_stem=scan.name, curve=curve, initial_scale=dict(s.scale), header_rows=None, header_ocr=None,
@@ -741,7 +747,8 @@ def install(app, root: Path, runner) -> None:
         out = cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_NEAREST, borderValue=(255, 255, 255))
         d = Path(tempfile.mkdtemp(prefix="rotated_", dir=run_dir)); q = d / (scan.stem + ".tif")
         from PIL import Image
-        Image.fromarray(out).save(q)
+        from pylogdigitizer.scan_io import copy_dpi
+        Image.fromarray(out).save(q, **copy_dpi(scan))
         return q
 
     def straightened_copy(src: Path, lattice: dict, even_depth: bool = True, even_info: dict | None = None) -> Path:

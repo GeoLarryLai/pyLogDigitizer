@@ -48,6 +48,8 @@ Installing from source builds the Rust tracer and needs a Rust toolchain. Withou
 
 The app opens TIFF, PNG, JPEG and PDF, plus an optional LAS file as a reference. The Python API loads TIFF, PNG and JPEG, or any other still image Pillow can open. A scanned (raster) PDF is read from the image on the first page. A digital-print PDF that still has vector curves is read straight from its line drawings (experimental). Multi-page files use only the first page, except vector PDFs, where the page with the curves is found on its own.
 
+Scans from 200 to 400 dpi are read as they are. Other resolutions (100–1200 dpi) are resampled to 300 dpi automatically, using the dpi stored in the image file or the page size of a scanned PDF. If a file has no usable dpi, 300 dpi is assumed and the app shows a short note.
+
 ## What it can do
 
 - Machine-learning assisted: a bundled U-Net (a small neural network) sorts every pixel of a scan into paper, grid, curve or text so tracing follows only curve ink, and deep-learning optical character recognition (OCR) reads curve names and scales from the header. Both are pretrained, run on an ordinary computer with no training per file, and can be retrained on your own scans.

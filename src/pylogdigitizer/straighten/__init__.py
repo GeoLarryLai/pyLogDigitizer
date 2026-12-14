@@ -346,25 +346,24 @@ def straighten_file(src, dst, lat: Lattice, even_depth: bool = True, even_info: 
     ``even_depth``: also space the depth lines evenly (:func:`even_rows_map`; on by default).
     If ``even_info`` is a dict, it is filled with the :func:`even_rows_map` info (or emptied)."""
     from PIL import Image
+    from pylogdigitizer.scan_io import load_ink, load_rgb, load_scan, copy_dpi
     Image.MAX_IMAGE_PIXELS = None
-    im = Image.open(src); mode = im.mode
+    im = Image.open(src); mode = im.mode       # pixels come from scan_io: the 300 dpi working frame
     info = {}
     if mode == "1":
-        a = warp(np.asarray(im.convert("L")) < 128, lat)
+        a = warp(load_ink(src), lat)
         if even_depth:
             m, info = even_rows_map(a)
             a = a if m is None else apply_rows(a, m)
         out = Image.fromarray(a == 0).convert("1")
         kw = dict(compression="group4")
     else:
-        a = warp(np.asarray(im.convert("RGB" if mode not in ("L",) else "L")), lat)
+        a = warp(load_scan(src).image if mode == "L" else load_rgb(src), lat)
         if even_depth:
             m, info = even_rows_map((a if a.ndim == 2 else a.mean(-1)) < 128)
             a = a if m is None else apply_rows(a, m)
         out = Image.fromarray(a); kw = dict(compression="tiff_lzw")
-    dpi = im.info.get("dpi")
-    if dpi:
-        kw["dpi"] = dpi
+    kw.update(copy_dpi(src))
     dst = Path(dst); dst.parent.mkdir(parents=True, exist_ok=True)
     out.save(dst, **kw)
     if even_info is not None:

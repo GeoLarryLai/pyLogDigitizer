@@ -120,12 +120,12 @@ def section_image(store: ProjectStore, sid: str) -> tuple[Path, tuple[int, int] 
         from PIL import Image
         from pylogdigitizer import straighten as sg
         from pylogdigitizer.grid_rectify import Lattice
-        from pylogdigitizer.scan_io import load_ink
+        from pylogdigitizer.scan_io import load_ink, copy_dpi
         ink = load_ink(s["scan"])[s["row0"]:s["row1"]]
         g = lambda k: store.get_array(f"A/{sid}/lattice_{k}")
         lat = Lattice(g("X"), g("Y"), g("u"), g("v"), tuple(s["info"]["lattice_shape"]))
         out.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(~sg.warp(ink, lat)).convert("1").save(out, compression="group4")
+        Image.fromarray(~sg.warp(ink, lat)).convert("1").save(out, compression="group4", **copy_dpi(s["scan"]))
     return out, None
 
 
@@ -614,9 +614,12 @@ class Project:
                 if R.get("clean") is not None:
                     put_mask(self.store, f"B/{key}/clean", R["clean"])
                 extra = dict(panel_scale=R["panel_scale"], panel_width=int(np.asarray(R["clean"]).shape[1])) if R.get("panel_scale") else {}
-                self.store.put_curve(sid, c["name"], **{k: x for k, x in c.items() if k != "name"}, **extra, n=int(len(d)), traced=int(ok.sum()),
-                                     depth_top=float(np.nanmin(d)) if len(d) else None,
-                                     depth_bottom=float(np.nanmax(d)) if len(d) else None, notes=notes)
+                # one dict: curve-map columns, then the traced results (a curve map row may carry columns such
+                # as section, n or notes; the section is the row's own sid, the traced results win)
+                info = {**{k: x for k, x in c.items() if k not in ("name", "section")}, **extra, "n": int(len(d)),
+                        "traced": int(ok.sum()), "depth_top": float(np.nanmin(d)) if len(d) else None,
+                        "depth_bottom": float(np.nanmax(d)) if len(d) else None, "notes": notes}
+                self.store.put_curve(sid, c["name"], **info)
             return "done", dict(samples=int(ok.sum()), note="; ".join(notes))
 
         return self._items("B", items, work, redo)

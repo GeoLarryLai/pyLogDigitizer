@@ -90,7 +90,7 @@ def classify_pieces(curve_ink: np.ndarray, px_scale: float = 1.0, dot_len: float
 
     Returns dict(lab (piece labels), kind (per piece: 0 none, 1 solid, 2 dash, 3 dot, 4 fill,
     5 dash-dot), width (per piece stroke width px), length (per piece px)). Lengths are px at
-    300 dpi times ``px_scale``. ``grid``: mask of the printed grid lines (same shape); pieces
+    300 dpi (scans outside 200-400 dpi are resampled to 300 dpi on load, see scan_io) times ``px_scale``. ``grid``: mask of the printed grid lines (same shape); pieces
     lying mostly on it (> ``max_on_grid``) are leftovers of the grid, not curve."""
     import cv2
     m = np.asarray(curve_ink, bool)

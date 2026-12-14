@@ -44,6 +44,8 @@ class Layout:
     _ocr_values: list | None = field(default=None, repr=False)
     sections: list = field(default_factory=list, repr=False)   # [(labels, mode, scores)] per depth-label lattice
     layout_mode: str = "default"    # "default", "thin_borders" or "grey_thin_borders" (grey-grid retry)
+    scan_dpi: float = 300.0         # scan resolution (scans outside 200-400 dpi are resampled to 300 dpi, see scan_io)
+    resolution_note: str = ""       # set when the resolution was unknown and 300 dpi was assumed
 
     def with_section(self, i: int) -> "Layout":
         """The same layout using the i-th depth-label lattice (a sheet can hold e.g. a 2" and a 5" log)."""
@@ -139,6 +141,7 @@ def analyze_layout(path, x_range: tuple[int, int] | None = None, rows: tuple[int
         edges[:, flat] = med[flat]
     L = Layout(ink, x0, r0, ang, tracks, probe, centers, edges, names)
     L.layout_mode = mode
+    L.scan_dpi, L.resolution_note = float(info.get("scan_dpi") or 300.0), info.get("resolution_note") or ""
     t3 = time.time()
     dcol = L.panel("depth", (0, ink.shape[0]))
     if mode != "default":
@@ -202,8 +205,12 @@ def calibrate_depth(L: Layout, track: str = "track1", first_depth: float | None 
     c, major = tgd.grid_rows(panel, 0.6)
     heavy = c[major] + a0
     dm, anchors, res, info = dc.calibrate_labels(rows, heavy, values, first_depth, label_interval, line_rows=c + a0)
-    checks = dc.validate_depth_map(dm, anchors, res, L.ink.shape[0] - L.probe_row, n_labels=len(rows)) if validate else {}
+    # pixel sizes count as 300 dpi: scan_io resamples scans outside 200-400 dpi to 300 dpi on load
+    checks = dc.validate_depth_map(dm, anchors, res, L.ink.shape[0] - L.probe_row, dpi=300.0, n_labels=len(rows)) if validate else {}
     checks.update(info)
+    checks["scan_dpi"] = getattr(L, "scan_dpi", 300.0)
+    if getattr(L, "resolution_note", ""):
+        checks["resolution_note"] = L.resolution_note
     return dm, anchors, res, checks
 
 
