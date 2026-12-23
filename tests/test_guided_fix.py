@@ -118,14 +118,14 @@ def test_session_and_training_keep_picks(project, tmp_path):
     s = _session(project); r = _wrong_row(s)
     sp = s.check_spots()[0]; s.answer_spot(sp["id"], "skip")
     s.pin(r, float(xa(r))); s.add_stroke([(r + 300, float(xa(r + 300))), (r + 400, float(xa(r + 400)))])
-    p = s.save_session(tmp_path / "s.json"); d = json.loads(p.read_text())
+    p = s.save_session(tmp_path / "s.json"); d = json.loads(p.read_text(encoding="utf-8"))
     assert d["version"] == 2 and len(d["strokes"]) == 1 and d["decisions"][0]["choice"] == "skip"
     s2 = AssistedSession.from_session_file(p)
     assert s2.anchors == s.anchors and s2.strokes == s.strokes and s2.decisions == s.decisions
     # reload re-traces in one pass; incremental local re-traces may differ by one DP column on a few rows
     d = np.abs(s2.T["x"] - s.T["x"]); assert d.max() <= s.T["fx"] and (d > 0).mean() < 0.03
     out = s.save_training(tmp_path / "corr")
-    meta = json.loads((out / "metadata.json").read_text())
+    meta = json.loads((out / "metadata.json").read_text(encoding="utf-8"))
     assert meta["picks"] == [list(a) for a in s.anchors] and meta["n_strokes"] == 1 and meta["decisions"][0]["choice"] == "skip"
 
 
@@ -142,7 +142,7 @@ def test_cursor_circle_only_changes_rows_inside(project):
     s.circle_retrace(r, float(xa(r)), radius_px=rad, through=True); x1 = s.T["x"].copy()
     from pylogdigitizer.assisted_tracing import AssistedSession
     import json, tempfile, os
-    f = os.path.join(tempfile.mkdtemp(), "s.json"); open(f, "w").write(json.dumps(s.session_dict(), default=str))
+    f = os.path.join(tempfile.mkdtemp(), "s.json"); open(f, "w", encoding="utf-8").write(json.dumps(s.session_dict(), default=str))
     s2 = AssistedSession.from_session_file(f)
     assert np.allclose(s2.T["x"], x1, equal_nan=True)                       # replayed from the session file
 
@@ -165,7 +165,7 @@ def test_node_snap_is_local_instant_and_snaps_to_ink(project):
     assert s.undo() == "node" and np.array_equal(s.T["x"], x0) and s.nodes == []
     s.node_snap(r, float(xa(r)), radius_px=rad); x1 = s.T["x"].copy()
     from pylogdigitizer.assisted_tracing import AssistedSession
-    f = os.path.join(tempfile.mkdtemp(), "s.json"); open(f, "w").write(json.dumps(s.session_dict(), default=str))
+    f = os.path.join(tempfile.mkdtemp(), "s.json"); open(f, "w", encoding="utf-8").write(json.dumps(s.session_dict(), default=str))
     assert np.allclose(AssistedSession.from_session_file(f).T["x"], x1, equal_nan=True)
 
 
@@ -186,7 +186,7 @@ def test_hidden_interval_is_null_and_a_tricky_spot(project, tmp_path):
     assert gm.any() and np.isnan(v[gm]).all()
     las = read_las(s.export_las(tmp_path / "h.las")).df()["GR"]
     assert las.loc[R["depth"][m].min() + 1:R["depth"][m].max() - 1].isna().all()
-    d = json.loads(s.save_session(tmp_path / "h.json").read_text())
+    d = json.loads(s.save_session(tmp_path / "h.json").read_text(encoding="utf-8"))
     assert d["hidden_intervals"] == [[1200.0, 1500.0]]
     s2 = AssistedSession.from_session_file(tmp_path / "h.json")
     assert s2.hidden_intervals == s.hidden_intervals and np.isnan(s2.result()["value"][m]).all()

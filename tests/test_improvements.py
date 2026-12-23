@@ -8,7 +8,6 @@ import hashlib
 import re
 import threading
 import time
-import tomllib
 from pathlib import Path
 
 import numpy as np
@@ -343,10 +342,10 @@ def test_onnx_strip_segmenter_parity_with_full_image(monkeypatch):
 
 # ------------------------------------------------------------------ 7. UI HTML/CSS/JS invariants
 def test_ui_html_css_js_improvements():
-    shell_css = (SRC / "app" / "shell" / "static" / "shell.css").read_text()
-    shell_js = (SRC / "app" / "shell" / "static" / "shell.js").read_text()
-    app_html = (SRC / "app" / "static" / "index.html").read_text()
-    app_js = (SRC / "app" / "static" / "app.js").read_text()
+    shell_css = (SRC / "app" / "shell" / "static" / "shell.css").read_text(encoding="utf-8")
+    shell_js = (SRC / "app" / "shell" / "static" / "shell.js").read_text(encoding="utf-8")
+    app_html = (SRC / "app" / "static" / "index.html").read_text(encoding="utf-8")
+    app_js = (SRC / "app" / "static" / "app.js").read_text(encoding="utf-8")
 
     assert "button.primary{" in shell_css
     assert "#cancelBtn" in shell_css and "#jobBox" in shell_css
@@ -370,7 +369,8 @@ def test_ui_html_css_js_improvements():
 def test_pyproject_intel_mac_py314_platform_marker():
     from packaging.requirements import Requirement
 
-    data = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    tomllib = pytest.importorskip("tomllib")                          # standard library from Python 3.11
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     deps = data["project"]["dependencies"]
     ocr_reqs = [Requirement(d) for d in deps if d.startswith(("onnxruntime", "rapidocr"))]
     assert len(ocr_reqs) == 2

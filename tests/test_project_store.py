@@ -110,7 +110,7 @@ def test_history_survives_reopen(tmp_path):
 
 def test_old_session_and_foreign_files(tmp_path):
     old = tmp_path / "W1.pld"
-    old.write_text(json.dumps({"scan": "x.tif", "curves": []}))
+    old.write_text(json.dumps({"scan": "x.tif", "curves": []}), encoding="utf-8")
     with pytest.raises(ProjectError, match="0.5.0 session"):
         open_project(old)
     other = tmp_path / "other.pld"

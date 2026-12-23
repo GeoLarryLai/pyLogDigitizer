@@ -1733,14 +1733,14 @@ class AssistedSession:
     def save_session(self, path) -> Path:
         """Save everything needed to replay this digitization (no image data)."""
         p = Path(path); p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(self.session_dict(), indent=1, default=float)); return p
+        p.write_text(json.dumps(self.session_dict(), indent=1, default=float), encoding="utf-8"); return p
 
     @classmethod
     def from_session_file(cls, path, root=None, layout=None, cost_mode: str | None = None,
                           ml_model_path: str | None = None, ml_weight: float | None = None) -> "AssistedSession":
         """Replay a saved session: same section, calibration, scale and anchors (global trace with
         all anchors). ``root`` resolves relative scan/LAS paths; ``layout`` reuses an analyzed Layout."""
-        d = json.loads(Path(path).read_text()); root = Path(root) if root else Path.cwd()
+        d = json.loads(Path(path).read_text(encoding="utf-8")); root = Path(root) if root else Path.cwd()
         fix = lambda p: (str(p) if (p is None or Path(p).is_absolute()) else str(root / p))
         sc_ = d["calibration"]["scale"]
         s = cls(fix(d["scan"]), curve=d["curve"], well=d["well"], las_path=fix(d.get("las")),

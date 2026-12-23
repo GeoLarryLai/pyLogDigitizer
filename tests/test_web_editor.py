@@ -144,7 +144,7 @@ def test_api_end_to_end(client, project):
     assert "~A" in client.get(las["url"]).text
     tr = client.post(S + "/save_training").json(); assert (project / tr["path"] / "metadata.json").exists()
     ss = client.post(S + "/save_session").json()
-    assert json.loads((project / ss["path"]).read_text())["scan"] == "example_data/SYN_1/syn.tif"
+    assert json.loads((project / ss["path"]).read_text(encoding="utf-8"))["scan"] == "example_data/SYN_1/syn.tif"
     assert client.delete(S + "/anchors/0").json()["n_anchors"] == 3
     assert client.delete(S + "/anchors/9").status_code == 404
 

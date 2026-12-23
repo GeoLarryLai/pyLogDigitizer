@@ -80,10 +80,10 @@ def test_old_manual_json_converted_once(tmp_path):
     d = tmp_path / "out"; d.mkdir()
     rows = np.arange(0, 2000, 1.0)
     np.savez(d / "W_s1.trace.npz", r0=rows, d0=1000 + rows / 10, fit0=np.array([200 / 150, 0.0]))
-    (d / "W_s1.trace.json").write_text(json.dumps([dict(name="GR", type="linear", left=0, right=150)]))
+    (d / "W_s1.trace.json").write_text(json.dumps([dict(name="GR", type="linear", left=0, right=150)]), encoding="utf-8")
     (d / "W_s1.GR.manual.json").write_text(json.dumps(dict(curve="GR", version=1, dots=[
-        dict(row=500, x=100, window_ft=2.0, spacing_ft=1.0, method=1), dict(row=900, x=50, window_ft=4.0, spacing_ft=0.5, method=0)])))
-    (d / "W_s1.SP.manual.json").write_text(json.dumps(dict(curve="SP", dots=[])))
+        dict(row=500, x=100, window_ft=2.0, spacing_ft=1.0, method=1), dict(row=900, x=50, window_ft=4.0, spacing_ft=0.5, method=0)])), encoding="utf-8")
+    (d / "W_s1.SP.manual.json").write_text(json.dumps(dict(curve="SP", dots=[])), encoding="utf-8")
     with open_project(tmp_path / "W.pld") as st:
         r = import_manual_json(st, d)
         assert r["files"] == 1 and r["anchors"] == 2 and any("SP" in x for x in r["skipped"])

@@ -141,7 +141,7 @@ def train_model(root, name: str, base: str = sm.BASE, from_scratch: bool = False
         meta = dict(name=out.name, base=None if from_scratch else base, from_scratch=bool(from_scratch), steps=steps,
                     samples=len(train_s), held_out=len(hold), iou_held_out=scores, final_loss=round(float(np.mean(losses[-20:])), 4),
                     train_s=round(time.time() - t0, 1), created=datetime.datetime.now().isoformat(timespec="seconds"))
-        (out / "meta.json").write_text(json.dumps(meta, indent=1))
+        (out / "meta.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
         return meta
     except BaseException:
         if not (out / "model.onnx").exists():          # a failed run leaves no half model behind

@@ -66,7 +66,7 @@ def list_models(root) -> list[dict]:
     for m in d.glob("*/model.onnx") if d.exists() else []:
         meta = {}
         try:
-            meta = json.loads((m.parent / "meta.json").read_text())
+            meta = json.loads((m.parent / "meta.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             pass
         found.append(dict(name=m.parent.name, label=m.parent.name, path=str(m), bundled=False, meta=meta,
@@ -134,14 +134,14 @@ def save_sample(root, ink: np.ndarray, label: np.ndarray, trace: dict, meta: dic
     Image.fromarray(np.asarray(label, np.uint8)).save(d / "label.png")
     keys = ("row", "x", "depth_ft", "value")
     cols = [np.asarray(trace.get(k, []), float) for k in keys]
-    with open(d / "trace.csv", "w", newline="") as fh:
+    with open(d / "trace.csv", "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh); w.writerow(keys)
         for row in zip(*cols):
             w.writerow(["" if not np.isfinite(v) else round(float(v), 3) for v in row])
     m = dict(format_version=FORMAT_VERSION, created=datetime.datetime.now().isoformat(timespec="seconds"), **meta)
     if m.get("line_style", "") not in LINE_STYLES:
         raise ValueError(f"line_style must be one of {LINE_STYLES[1:]}")
-    (d / "meta.json").write_text(json.dumps(m, indent=1, default=str))
+    (d / "meta.json").write_text(json.dumps(m, indent=1, default=str), encoding="utf-8")
     return d
 
 
@@ -158,7 +158,7 @@ def load_sample(path) -> dict:
     lab = np.asarray(Image.open(p / "label.png"), np.uint8)
     if lab.shape != ink.shape or lab.max(initial=0) > 3:
         raise ValueError(f"{p.name}: label.png must match image.png and hold classes 0-3")
-    meta = json.loads((p / "meta.json").read_text()) if (p / "meta.json").exists() else {}
+    meta = json.loads((p / "meta.json").read_text(encoding="utf-8")) if (p / "meta.json").exists() else {}
     return dict(ink=ink, label=lab, meta=meta, path=p)
 
 
@@ -169,10 +169,10 @@ def save_straighten_pair(root, before: np.ndarray, after: np.ndarray, lattice: d
     d.mkdir(parents=True, exist_ok=True)
     for name, a in (("before.png", before), ("after.png", after)):
         Image.fromarray(~np.asarray(a, bool)).save(d / name)          # 1-bit PNG, ink black
-    (d / "lattice.json").write_text(json.dumps(lattice))
+    (d / "lattice.json").write_text(json.dumps(lattice), encoding="utf-8")
     (d / "meta.json").write_text(json.dumps(dict(format_version=FORMAT_VERSION,
                                                  created=datetime.datetime.now().isoformat(timespec="seconds"), **meta),
-                                            indent=1, default=str))
+                                            indent=1, default=str), encoding="utf-8")
     return d
 
 
@@ -184,7 +184,7 @@ def data_summary(root) -> dict:
     styles: dict = {}
     for p in s:
         try:
-            st = json.loads((p / "meta.json").read_text()).get("line_style") or "untagged"
+            st = json.loads((p / "meta.json").read_text(encoding="utf-8")).get("line_style") or "untagged"
         except (OSError, ValueError):
             st = "untagged"
         styles[st] = styles.get(st, 0) + 1

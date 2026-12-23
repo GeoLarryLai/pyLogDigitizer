@@ -33,9 +33,10 @@ def find_scans(folder, wells: list[str] | None = None, recursive: bool = False) 
     """({well name: scan file}, [asked-for wells that were not found]). The well name is the file name without its
     suffix; a second file with the same name gets the suffix added (W1_pdf). Hidden files and links are skipped."""
     folder = Path(folder).expanduser()
-    files = sorted(p for p in (folder.rglob("*") if recursive else folder.glob("*"))
+    files = sorted((p for p in (folder.rglob("*") if recursive else folder.glob("*"))
                    if p.suffix.lower() in SCAN_SUFFIXES and not p.is_symlink() and p.is_file()
-                   and not any(part.startswith(".") for part in p.relative_to(folder).parts))
+                   and not any(part.startswith(".") for part in p.relative_to(folder).parts)),
+                   key=lambda p: p.relative_to(folder).parts)   # case-sensitive path parts: same order on Windows
     found: dict[str, Path] = {}
     for p in files:
         found[p.stem if p.stem not in found else f"{p.stem}_{p.suffix[1:].lower()}"] = p

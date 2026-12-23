@@ -106,7 +106,7 @@ def test_export_only_on_press(app_sid, tmp_path):
     r = c.post(f"/app/api/{sid}/export/las").json(); assert len(r["written"]) == 1 and r["exists"]
     names = sorted(pathlib.Path(p).name for p in c.post(f"/app/api/{sid}/export/all").json()["written"])
     assert "SYN_1_syn_GR.las" in names and "SYN_1_syn_GR.csv" in names and "SYN_1_syn_GR_session.json" in names
-    d = json.loads((tmp_path / "x" / "SYN_1_syn_GR_session.json").read_text()); assert d["scan"] == "example_data/SYN_1/syn.tif"
+    d = json.loads((tmp_path / "x" / "SYN_1_syn_GR_session.json").read_text(encoding="utf-8")); assert d["scan"] == "example_data/SYN_1/syn.tif"
     from pylogdigitizer.las_export import read_las
     las = read_las(tmp_path / "x" / "SYN_1_syn_GR.las"); csv = np.loadtxt(tmp_path / "x" / "SYN_1_syn_GR.csv", delimiter=",", skiprows=1)
     assert np.allclose(las.index, csv[:, 0]) and np.allclose(las.curves[1].data, csv[:, 1], atol=1e-5)
@@ -280,7 +280,7 @@ def test_header_lines_route_and_check_and_save_outputs(app_sid, tmp_path):
     assert all(0 <= f <= 1 for f in q["frac"] if f is not None) and g["ticks"] and g["height"] == H
     c.post(f"/app/api/{sid}/export/folder", json={"path": str(tmp_path)})
     (csvp,) = c.post(f"/app/api/{sid}/export/logs_csv", json={"ids": [q["id"]]}).json()["written"]
-    head = pathlib.Path(csvp).read_text().splitlines()
+    head = pathlib.Path(csvp).read_text(encoding="utf-8").splitlines()
     assert pathlib.Path(csvp).name == "SYN_1_syn_logs.csv" and head[0].split(",") == ["DEPT", q["name"]] and len(head) == len(q["depth"]) + 1
     for img in (True, False):
         (png,) = c.post(f"/app/api/{sid}/export/figure", json={"image": img}).json()["written"]

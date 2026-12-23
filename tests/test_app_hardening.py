@@ -123,7 +123,7 @@ def test_unique_curve_keys_in_las_and_logs_csv(sess, tmp_path):
         L = read_las(las); name = e.curves[0]["name"]
         assert {name, f"{name}_2"} <= set(L.keys())
         (p,) = c.post(f"/app/api/{sid}/export/logs_csv").json()["written"]
-        assert pathlib.Path(p).read_text().splitlines()[0].split(",") == ["DEPT", name, f"{name}_2"]
+        assert pathlib.Path(p).read_text(encoding="utf-8").splitlines()[0].split(",") == ["DEPT", name, f"{name}_2"]
     finally:
         e.curves.pop()
 

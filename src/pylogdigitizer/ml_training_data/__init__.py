@@ -102,16 +102,16 @@ def save_correction(root: str | Path, image: np.ndarray, trace: dict[str, np.nda
     _polylines(m, pr, xp, ok, thickness)
     Image.fromarray(m).save(d / "mask.png")
     n = len(pr)
-    with open(d / "trace.csv", "w", newline="") as f:
+    with open(d / "trace.csv", "w", newline="", encoding="utf-8") as f:
         wr = csv.writer(f); wr.writerow(TRACE_FIELDS)
         cols = [np.asarray(trace[k]) for k in TRACE_FIELDS]
         for i in range(n):
             wr.writerow([int(c[i]) if k == "off_scale" else round(float(c[i]), 4) for k, c in zip(TRACE_FIELDS, cols)])
-    (d / "anchors.json").write_text(json.dumps([[float(a), float(b)] for a, b in anchors], indent=1))
-    (d / "calibration.json").write_text(json.dumps(calibration, indent=1, default=float))
+    (d / "anchors.json").write_text(json.dumps([[float(a), float(b)] for a, b in anchors], indent=1), encoding="utf-8")
+    (d / "calibration.json").write_text(json.dumps(calibration, indent=1, default=float), encoding="utf-8")
     meta = dict(metadata, format_version=FORMAT_VERSION, created=datetime.datetime.now().isoformat(timespec="seconds"),
                 shape=list(img.shape[:2]))
-    (d / "metadata.json").write_text(json.dumps(meta, indent=1, default=str))
+    (d / "metadata.json").write_text(json.dumps(meta, indent=1, default=str), encoding="utf-8")
     return d
 
 
@@ -123,14 +123,14 @@ def load_correction(path: str | Path) -> dict[str, Any]:
     for f in FILES:
         if not (d / f).exists():
             raise FileNotFoundError(f"{d}: missing {f} (expected files: {', '.join(FILES)})")
-    with open(d / "trace.csv") as f:
+    with open(d / "trace.csv", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     trace = {k: np.array([float(r[k]) for r in rows]) for k in TRACE_FIELDS}
     trace["off_scale"] = trace["off_scale"].astype(bool)
     return dict(path=d, image=np.asarray(Image.open(d / "image.png")), mask=np.asarray(Image.open(d / "mask.png")) > 0,
-                trace=trace, anchors=json.loads((d / "anchors.json").read_text()),
-                calibration=json.loads((d / "calibration.json").read_text()),
-                metadata=json.loads((d / "metadata.json").read_text()))
+                trace=trace, anchors=json.loads((d / "anchors.json").read_text(encoding="utf-8")),
+                calibration=json.loads((d / "calibration.json").read_text(encoding="utf-8")),
+                metadata=json.loads((d / "metadata.json").read_text(encoding="utf-8")))
 
 
 def list_corrections(root: str | Path) -> list[Path]:

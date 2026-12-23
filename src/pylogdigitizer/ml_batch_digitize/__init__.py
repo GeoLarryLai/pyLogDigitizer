@@ -301,7 +301,7 @@ def digitize_batch(
         {k: v for k, v in r.items() if k not in ("depth", "value", "conf", "ml_conf")}
         for r in results
     ]
-    (out_root / "batch_summary.json").write_text(json.dumps(summary, indent=2))
+    (out_root / "batch_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return results
 
 

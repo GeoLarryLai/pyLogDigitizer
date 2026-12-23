@@ -242,7 +242,7 @@ def test_batch_finds_scans_and_skips_done(tmp_path, monkeypatch):
     res = bw.batch_digitize(tmp_path, tmp_path / "out", say=lines.append)
     assert res["done"] == ["W1", "W3"] and list(res["failed"]) == ["W2"] and "RuntimeError: bad scan" in res["failed"]["W2"]   # one failure never stops the run
     assert lines[0].startswith("1 / 3 (33%)") and any(l.startswith("3 / 3 (100%)") for l in lines)
-    assert "W2" in (tmp_path / "out" / "batch_errors.log").read_text()
+    assert "W2" in (tmp_path / "out" / "batch_errors.log").read_text(encoding="utf-8")
     calls.clear(); bw.batch_digitize(tmp_path, tmp_path / "out", say=lambda s: None); assert calls == ["W2"]                  # done wells are skipped
     calls.clear(); bw.batch_digitize(tmp_path, tmp_path / "out", redo=True, say=lambda s: None); assert calls == ["W1", "W2", "W3"]
 
@@ -252,7 +252,7 @@ def test_batch_cli_and_console_scripts(tmp_path):
     tomllib = pytest.importorskip("tomllib")
     from pylogdigitizer.cli import main
     assert main(["batch", str(tmp_path)]) == 0                                                      # nothing to do is not an error
-    scripts = tomllib.loads((pathlib.Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())["project"]["scripts"]
+    scripts = tomllib.loads((pathlib.Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))["project"]["scripts"]
     assert scripts["pylogdigitizer-editor"] == "pylogdigitizer.trace_editor_app:main"
 
 

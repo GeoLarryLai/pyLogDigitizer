@@ -20,11 +20,11 @@ def test_sauvola_matches_bruteforce():
 
 
 def test_dropped_dependencies_not_imported():
-    deps = re.search(r"dependencies = \[(.*?)\]", (ROOT / "pyproject.toml").read_text(), re.S).group(1)
+    deps = re.search(r"dependencies = \[(.*?)\]", (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.S).group(1)
     for name in ("scipy", "scikit-image", "tifffile"):
         assert f'"{name}"' not in deps
     pat = re.compile(r"^\s*(import|from)\s+(scipy|skimage|tifffile)\b", re.M)
-    hits = [str(p) for p in (ROOT / "src").rglob("*.py") if pat.search(p.read_text())]
+    hits = [str(p) for p in (ROOT / "src").rglob("*.py") if pat.search(p.read_text(encoding="utf-8"))]
     assert not hits, hits
 
 
@@ -49,5 +49,5 @@ def test_runtime_without_numba_torch_matplotlib():
                             "print(sorted(m for m in ('numba','torch','matplotlib','scipy') if m in sys.modules))"],
                            capture_output=True, text=True, timeout=120)
     assert probe.stdout.strip() == "[]", probe.stdout + probe.stderr[-1000:]
-    deps = re.search(r"dependencies = \[(.*?)\]", (ROOT / "pyproject.toml").read_text(), re.S).group(1)
+    deps = re.search(r"dependencies = \[(.*?)\]", (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.S).group(1)
     assert '"numba"' not in deps and '"torch"' not in deps

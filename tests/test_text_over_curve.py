@@ -40,7 +40,10 @@ def _sheet(tmp_path, text: bool, beside: bool = False):
     cv2.polylines(img, [np.c_[xc, rows].astype(np.int32).reshape(-1, 1, 2)], False, 0, 4)
     if text:
         xt = 366 if beside else int(xc[TEXT_ROWS[0]]) - 80          # beside: right of the curve, the letters never touch it
-        cv2.putText(img, "4400 FT", (xt, TEXT_ROWS[1] - 8), cv2.FONT_HERSHEY_DUPLEX, 1.1, 0, 3, cv2.LINE_AA)
+        from PIL import ImageDraw, ImageFont                 # Pillow draws the same glyphs on every OpenCV version
+        pil = Image.fromarray(img); ImageDraw.Draw(pil).text((xt, TEXT_ROWS[1] - 8), "4400 FT", fill=0,
+                                                              font=ImageFont.load_default(size=40), anchor="ls")
+        img = np.array(pil)
     p = tmp_path / ("beside.tif" if beside else "text.tif" if text else "plain.tif"); Image.fromarray(img).save(p)
     return p, xc
 

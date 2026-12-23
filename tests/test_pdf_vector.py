@@ -63,7 +63,7 @@ def test_fixture_traces_and_las(tmp_path):
     assert np.all(np.diff(g) == pytest.approx(0.5))
     out = log.to_las(tmp_path / "tiny.las")
     assert out.is_file()
-    text = out.read_text(errors="ignore")
+    text = out.read_text(errors="ignore", encoding="utf-8")
     assert "GR" in text and "DEPT" in text
 
 

@@ -44,7 +44,7 @@ def create_app(project_dir: str = ".", allowed_hosts=LOCAL_HOSTS):
 
     @app.get("/", response_class=HTMLResponse)
     def index():
-        return (STATIC / "index.html").read_text()
+        return (STATIC / "index.html").read_text(encoding="utf-8")
 
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon():

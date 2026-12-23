@@ -65,7 +65,7 @@ def catalog(root: Path) -> list[dict]:
     import yaml
     out, seen = [], set()
     for cfgp in sorted((root / "dataset_profiles").glob("*_wells.yaml")):
-        cfg = yaml.safe_load(cfgp.read_text()); data = cfg.get("data_dir", "example_data")
+        cfg = yaml.safe_load(cfgp.read_text(encoding="utf-8")); data = cfg.get("data_dir", "example_data")
         for w in cfg.get("wells", []):
             for r in w.get("runs", []):
                 st = dict(cfg.get("defaults", {})); st.update({k: r[k] for k in SETTING_KEYS if k in r})
@@ -385,7 +385,7 @@ def build_app(project_dir: str = ".") -> FastAPI:
             if d.get(k) and Path(d[k]).resolve().is_relative_to(root):
                 d[k] = Path(d[k]).resolve().relative_to(root).as_posix()
         import json
-        p.parent.mkdir(parents=True, exist_ok=True); p.write_text(json.dumps(_clean(d), indent=1))
+        p.parent.mkdir(parents=True, exist_ok=True); p.write_text(json.dumps(_clean(d), indent=1), encoding="utf-8")
         return dict(path=str(p.relative_to(root)))
 
     @app.delete("/api/sessions/{sid}")

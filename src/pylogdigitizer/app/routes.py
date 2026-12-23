@@ -56,7 +56,7 @@ def _display_path(path, root: Path) -> str:
         root_r = Path(root).resolve()
         if resolved == root_r:
             return root_r.name
-        return str(resolved.relative_to(root_r))
+        return resolved.relative_to(root_r).as_posix()          # forward slashes on every OS
     except Exception:
         return raw.name or str(raw)
 
@@ -2504,7 +2504,7 @@ def install(app, root: Path, runner) -> None:
                 def wcsv(p):
                     from pylogdigitizer.las_export import resample
                     g, v = resample(*curve_series(cur), step); c = s.curve.split(":")[0]
-                    with open(p, "w", newline="") as fh:
+                    with open(p, "w", newline="", encoding="utf-8") as fh:
                         w = csv.writer(fh); w.writerow(["DEPT", c])
                         for a, b in zip(g, v):
                             w.writerow([repr(float(a)), repr(float(b))])
@@ -2526,7 +2526,7 @@ def install(app, root: Path, runner) -> None:
                             d[kk] = Path(d[kk]).name
                     d["header_rows"] = e.app.get("header_rows")
                     d["curve_meta"] = {kk: cur.get(kk) for kk in ("track", "cls", "kind", "pattern", "unit")}
-                    Path(p).write_text(json.dumps(_clean(d), indent=1)); return p
+                    Path(p).write_text(json.dumps(_clean(d), indent=1), encoding="utf-8"); return p
                 out.append(locked(e, lambda s: e.guard.write(name + "_session.json", wses)))
             elif k == "logs_csv":      # every (or the chosen) curve on one depth grid, like the LAS
                 def wlcsv(p):
@@ -2537,7 +2537,7 @@ def install(app, root: Path, runner) -> None:
                     if not series:
                         raise SessionError("nothing traced yet")
                     g, cv = common_grid(series, step=step)
-                    with open(p, "w", newline="") as fh:
+                    with open(p, "w", newline="", encoding="utf-8") as fh:
                         w = csv.writer(fh); w.writerow(["DEPT", *cv])
                         for i, d in enumerate(g):
                             w.writerow([repr(float(d)), *(repr(float(v[i])) for v in cv.values())])

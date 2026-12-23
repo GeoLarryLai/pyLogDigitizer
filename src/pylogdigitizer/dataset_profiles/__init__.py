@@ -22,7 +22,7 @@ def load_profile(name_or_path: str, directory: Path = PROFILE_DIR) -> dict[str, 
     p = Path(name_or_path)
     if not p.exists():
         p = Path(directory) / f"{name_or_path}.yaml"
-    prof = yaml.safe_load(p.read_text())
+    prof = yaml.safe_load(p.read_text(encoding="utf-8"))
     missing = [k for k in REQUIRED_KEYS if k not in prof]
     if missing:
         raise ValueError(f"profile {p} missing keys: {missing}")

@@ -183,7 +183,7 @@ def test_word_edits_refit_scale_and_save(tmp_path):
     assert w["conf"] == 100 and w["corrected"] and w["ocr_text"] == "100"
     img = np.full((400, 1000), 255, np.uint8)
     names = ho.save_word_corrections(tmp_path, img, h["tracks"]["track1"]["words"], scan="x/s.tif")
-    assert names == ["s_0000.png"] and (tmp_path / "labels.tsv").read_text().split("\t")[1] == "200"
+    assert names == ["s_0000.png"] and (tmp_path / "labels.tsv").read_text(encoding="utf-8").split("\t")[1] == "200"
     with pytest.raises(IndexError):
         ho.apply_word_edits(h, "track1", [dict(i=9, text="x")])
 

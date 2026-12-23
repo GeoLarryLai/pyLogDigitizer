@@ -300,7 +300,7 @@ def train(
     ml_models.save_model(model, ckpt_path, metadata=meta)
 
     hist_path = out_path / "training_history.json"
-    hist_path.write_text(json.dumps(meta, indent=2))
+    hist_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return {
         "profile": profile,
         "model_path": str(ckpt_path),
