@@ -68,8 +68,8 @@ const CurveView = (() => {
       const my = ++seqL, g = geo(), [t, b] = visible(), h = b - t, t2 = t - 0.25 * h, b2 = b + 0.25 * h, s = sc(g) * dpr(), rows = (b2 - t2) * info.ppf;
       const w = Math.min(info.width, Math.max(32, Math.round(info.width * s))), hh = Math.min(Math.round(rows), Math.max(32, Math.round(rows * s)));
       return fetch(api.layerUrl(base, t2, b2, w, hh)).then(r => { if (!r.ok) throw new Error("no picture"); const T = +r.headers.get("X-Top"), B = +r.headers.get("X-Bottom"); return r.blob().then(bl => [T, B, bl]); })
-        .then(a => new Promise(res => { const im = new Image(); im.onload = () => res([a[0], a[1], im]); im.src = URL.createObjectURL(a[2]); }))
-        .then(a => { if (my !== seqL) return; if (lastUrl) URL.revokeObjectURL(lastUrl); lastUrl = a[2].src; layer = {img: a[2], top: a[0], bottom: a[1], kind: base, s: s}; draw(); })
+        .then(a => new Promise((res, rej) => { const url = URL.createObjectURL(a[2]); const im = new Image(); im.onload = () => res([a[0], a[1], im]); im.onerror = () => { URL.revokeObjectURL(url); rej(new Error("decode")); }; im.src = url; }))
+        .then(a => { if (my !== seqL) { URL.revokeObjectURL(a[2].src); return; } if (lastUrl) URL.revokeObjectURL(lastUrl); lastUrl = a[2].src; layer = {img: a[2], top: a[0], bottom: a[1], kind: base, s: s}; draw(); })
         .catch(() => {});
     }
     function loadOverview() {
@@ -284,8 +284,11 @@ const CurveView = (() => {
       if (base !== "none" && !info.layers[base]) base = ["nogrid_faint", "straight", "nogrid", "original"].find(k => info.layers[k]) || "none";
       clampView(); buildPanel(); syncControls(); draw(); return Promise.all([loadData(), loadLayer(true), loadOverview()]);
     }
-    function update(i) { info = i; syncControls(); draw(); return Promise.all([loadData(), loadLayer(true), loadOverview()]); }
-    return {destroy: () => { document.removeEventListener("keydown", key); ro.disconnect(); }, open: open, update: update, goto: goto, nextSpot: nextSpot, setTool: setTool, key: key, redraw: draw, slot: () => q(".cv-slot"),
+    function update(i) {
+      const sameCurve = !!(info && i && info.index === i.index && info.name === i.name && info.width === i.width && info.top === i.top && info.base === i.base && info.ppf === i.ppf && JSON.stringify(info.layers) === JSON.stringify(i.layers));
+      info = i; syncControls(); draw(); return Promise.all([loadData(), loadLayer(!sameCurve), loadOverview()]);
+    }
+    return {destroy: () => { document.removeEventListener("keydown", key); ro.disconnect(); if (lastUrl) { URL.revokeObjectURL(lastUrl); lastUrl = null; } }, open: open, update: update, goto: goto, nextSpot: nextSpot, setTool: setTool, key: key, redraw: draw, slot: () => q(".cv-slot"),
       get tool() { return tool; }, get base() { return base; }, get zoom() { return V.z; }, setZoom: setZoom, view: () => V};
   }
   function http(base) {        // the calls the view needs, on a curve editor API at base

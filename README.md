@@ -10,11 +10,11 @@
 > [!WARNING]
 > **pyLogDigitizer** is under active development, and many parts are still experimental and not fully validated. Please use with caution. It is meant for quick assessments and reasonably good LAS output. It is not a replacement for professional digitization services on critical, complex, or poor-quality sheets.
 
-**pyLogDigitizer** is a machine-learning-assisted digitizer that turns well-log image scans and digital-print PDFs into LAS (Log ASCII Standard) files. It finds the tracks, grid and depth numbers, reads the curve header, tells the curves apart (by ink colour on colour scans, by line style or by following each stroke on black-and-white scans) and traces each one. A distorted scan can be straightened so the depth lines sit level and the grid is squared up, and the printed grid can then be cleared. A local browser app lets you check and fix every step, and each well keeps its work in one project file (`<well>.pld`), so a run can be stopped and picked up again. Everything runs on your own computer; nothing is uploaded.
+**pyLogDigitizer** is a machine-learning-assisted digitizer that turns well-log image scans and digital-print Portable Document Format (PDF) files into Log ASCII Standard (LAS) files. It finds the tracks, grid and depth numbers, reads the curve header, tells the curves apart (by ink colour on colour scans, by line style or by following each stroke on black-and-white scans) and traces each one. A distorted scan can be straightened so the depth lines sit level and the grid is squared up, and the printed grid can then be cleared. A local browser app lets you check and fix every step, and each well keeps its work in one project file (`<well>.pld`), so a run can be stopped and picked up again. Everything runs on your own computer; nothing is uploaded.
 
 ## Installation
 
-Requires Python 3.10 or newer (3.10 to 3.13 on Intel Macs, because onnxruntime has no Intel Mac build for Python 3.14).
+Requires Python 3.10 or newer (3.10–3.14 on Windows, Apple Silicon and Intel Macs, and Linux). On Intel Macs running Python 3.14, optical character recognition (OCR) is skipped automatically during install because no `onnxruntime` wheel is published for that combination; the rest of the package works normally and OCR can be added with `pip install onnxruntime rapidocr` once available.
 
 **From PyPI**
 
@@ -46,9 +46,9 @@ Installing from source builds the Rust tracer and needs a Rust toolchain. Withou
 
 ## Supported input files
 
-The app opens TIFF, PNG, JPEG and PDF, plus an optional LAS file as a reference. The Python API loads TIFF, PNG and JPEG, or any other still image Pillow can open. A scanned (raster) PDF is read from the image on the first page. A digital-print PDF that still has vector curves is read straight from its line drawings (experimental). Multi-page files use only the first page, except vector PDFs, where the page with the curves is found on its own.
+The app opens Tagged Image File Format (TIFF), Portable Network Graphics (PNG), Joint Photographic Experts Group (JPEG) and PDF files, plus an optional LAS file as a reference. The Python application programming interface (API) loads TIFF, PNG and JPEG, or any other still image Pillow can open. A scanned (raster) PDF is read from the image on the first page. A digital-print PDF that still has vector curves is read straight from its line drawings (experimental). Multi-page files use only the first page, except vector PDFs, where the page with the curves is found on its own.
 
-Scans from 200 to 400 dpi are read as they are. Other resolutions (100–1200 dpi) are resampled to 300 dpi automatically, using the dpi stored in the image file or the page size of a scanned PDF. If a file has no usable dpi, 300 dpi is assumed and the app shows a short note.
+Scans from 200 to 400 dots per inch (dpi) are read as they are. Other resolutions (100–1200 dpi) are resampled to 300 dpi automatically, using the dpi stored in the image file or the page size of a scanned PDF. If a file has no usable dpi, 300 dpi is assumed and the app shows a short note.
 
 ## What it can do
 
@@ -65,7 +65,7 @@ Scans from 200 to 400 dpi are read as they are. Other resolutions (100–1200 dp
 - Trace every curve and read off-scale stretches on the backup scale where they wrap back in from the other edge. This happens only when a backup scale is printed in the header, and only when the wrapped piece joins the main curve within half a small grid division (adjustable).
 - Name the curves with common industry mnemonics (GR, SP, CALI, SN, LN, RLAT, ILD and others). Names can be edited in the app and in Python, and extra aliases can be added.
 - Check and fix everything in a local browser app. If you open a reference LAS, you can check a trace against it (correlation r and root-mean-square error, RMSE) in Check & save before you save. The LAS is used only for that check, not to pick a depth section or to guide the trace.
-- Write LAS 2.0 (0.5 ft step by default, or any step you type), plus figures and an optional CSV. Traces are dense and never smoothed.
+- Write LAS 2.0 (0.5 ft step by default, or any step you type) with per-curve source-flag curves (`<CURVE>_SRC`), scan Secure Hash Algorithm 256-bit (SHA-256) hash, and tool version in `~Other`, plus figures and an optional comma-separated values (CSV) file. Traces are dense and never smoothed.
 - Vector PDFs (curves stored as lines, not pixels) are detected automatically and read straight from the file, with no tracing; mixed PDFs take the header from the PDF text and trace the curves (experimental).
 
 **Limitations**
@@ -135,7 +135,7 @@ Run it in a folder with your scans (the bundled examples are listed when it is r
 3. **Tracks & depth**: check the track borders, grid and depth numbers.
 4. **Curves & scales**: the curves found by colour or line style, and the OCR'd header and scales, which can be corrected in place. The curve list is confirmed once per well before tracing.
 5. **Trace**: every curve is traced with the hybrid tracer; open *Advanced* only if a curve follows the wrong ink.
-6. **Trace & fix**: place anchors, draw along the curve, mark wrapped or empty depths, and pick the gap-fill level. Every fix keeps its own settings and is saved in the project file.
+6. **Fix**: place anchors, draw along the curve, mark wrapped or empty depths, and pick the gap-fill level. Every fix keeps its own settings and is saved in the project file.
 7. **Check & save**: the scan beside the digitized logs at the same depth; save figures, a CSV and the LAS file.
 
 A vector PDF is recognised automatically; the tracing steps are hidden and the app goes to **Check & save**.
@@ -177,7 +177,7 @@ Then check and correct the traced curves in the curve editor, a separate local b
 pylogdigitizer-editor <data-folder>
 ```
 
-It lists every well project (`.pld`) in the folder and shows one curve at a time over the scan. Choose the layer underneath (the scan as printed, straightened, or grid removed), add dots, voids or wraps where the trace is wrong, and press **Save and update LAS**. Every edit is kept in the project file, and the edited LAS file is written to `edited_las/` in the data folder. The main app's **Trace & fix** tab uses the same view. Text written on a curve is left out of the first automatic trace (blue marks where the trace joins across it), and your own dots may trace through it.
+It lists every well project (`.pld`) in the folder and shows one curve at a time over the scan. Choose the layer underneath (the scan as printed, straightened, or grid removed), add dots, voids or wraps where the trace is wrong, and press **Save and update LAS**. Every edit is kept in the project file, and the edited LAS file is written to `edited_las/` in the data folder. The main app's **Fix** tab uses the same view. Text written on a curve is left out of the first automatic trace (blue marks where the trace joins across it), and your own dots may trace through it.
 
 ## Notebooks
 

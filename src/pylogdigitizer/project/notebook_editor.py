@@ -26,7 +26,9 @@ curve in memory.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
+import threading
 
 import numpy as np
 
@@ -49,6 +51,7 @@ class TraceEditor:
         self.next_settings = dict(DEFAULT_SETTINGS); self.sel: int | None = None; self.mode = "anchor"
         self.window_ft = float(window_ft); self.pending_range: float | None = None; self.spot = -1
         self.fig = None; self.i = 0; self._cur = self._spots = self._clean = None
+        self._lock = threading.RLock()
         self.load(0)
 
     # ------------------------------------------------------------------ data
@@ -60,6 +63,9 @@ class TraceEditor:
         self.i = int(i) % len(self.queue); c = self.queue[self.i]; st = self.store; k = c["id"]
         self.key, self.name, self.info = k, c["name"], c["info"]
         self._cur = self._spots = self._clean = None           # only the opened curve is kept in memory
+        self._retrace_cache: OrderedDict = OrderedDict()
+        self._packed_masks: dict = {}
+        self._others_cache: list | None = None
         self.d, self.v0, self.src0, per, self._ctx = load_traced_curve(st, k, self.info, with_mask=False)
         fill_traced_gaps(self.v0, self.src0, per, self.P.settings)      # the auto trace as stage C starts from it
         ps = self.info.get("panel_scale") or {}
@@ -79,19 +85,29 @@ class TraceEditor:
     def anchors(self):
         return self.store.list_anchors(self.name, depth_range=(self.top, self.base))
 
+    def _get_packed_mask(self, name: str):
+        from .panel_layers import load_packed_mask
+        with self._lock:
+            if name not in self._packed_masks:
+                self._packed_masks[name] = load_packed_mask(self.store, name)
+            return self._packed_masks[name]
+
     def current(self) -> np.ndarray:
         """The curve with every fix applied, as stage C writes it (kept until the next change)."""
-        if self._cur is None:
-            anchors = self.anchors()
-            need = any(a.kind == "wrap" or (a.kind == "point" and a.settings.get("method", "retrace") != "drag") for a in anchors)
-            if need and self._clean is None:                                  # the track image mask only when a re-trace needs it
-                self._clean = get_mask(self.store, f"B/{self.key}/clean")
-            elif not need:
-                self._clean = None
-            v = self.v0.copy()
-            apply_fixes(self.store, self.name, self.d, v, self.src0.copy(), dict(self._ctx, clean=self._clean if need else None))
-            self._cur = v
-        return self._cur
+        with self._lock:
+            if self._cur is None:
+                anchors = self.anchors()
+                need = any(a.kind == "wrap" or (a.kind == "point" and a.settings.get("method", "retrace") != "drag") for a in anchors)
+                clean = self._get_packed_mask(f"B/{self.key}/clean") if need else None
+                self._clean = clean
+                v = self.v0.copy()
+                apply_fixes(
+                    self.store, self.name, self.d, v, self.src0.copy(),
+                    dict(self._ctx, clean=clean),
+                    retrace_cache=self._retrace_cache,
+                )
+                self._cur = v
+            return self._cur
 
     def _changed(self) -> None:
         self._cur = self._spots = None
@@ -242,7 +258,7 @@ class TraceEditor:
         if m is None:
             return None
         r = np.interp([top, bottom], m[0], m[1]); r0, r1 = float(min(r)), float(max(r))
-        png = render_layer(self.store, self.key, self.info, kind, (r0, r1), w, h)
+        png = render_layer(self.store, self.key, self.info, kind, (r0, r1), w, h, mask_cache=self._packed_masks)
         if png is None:
             return None
         o = np.argsort(m[1]); d0, d1 = np.interp([np.floor(r0), np.ceil(r1)], m[1][o], m[0][o])
@@ -293,26 +309,30 @@ class TraceEditor:
     def others(self, top: float, bottom: float, px: int = 600) -> list[dict]:
         """The other curves of this track (same section, track and panel width): their stored trace on this curve's pixel axis."""
         from pylogdigitizer.trace_editor_app.curve_view import series
-        out = []
-        for c in self.queue:
-            i = c["info"]
-            if c["id"] == self.key or c["section"] != self.queue[self.i]["section"] or i.get("track") != self.info.get("track") or i.get("panel_width") != self.info.get("panel_width"):
-                continue
-            d, v, src, per, _ = load_traced_curve(self.store, c["id"], i, with_mask=False)
-            fill_traced_gaps(v, src, per, self.P.settings)
-            ps = i.get("panel_scale") or {}
-            sc = dict(left=ps.get("left", i.get("left", 0.0)), right=ps.get("right", i.get("right", 1.0)), type=ps.get("type", i.get("type", "linear")))
-            out.append(dict(name=c["name"], **series(d, value_to_panel(sc, self.width, v), top, bottom, px)))
-        return out
+        with self._lock:
+            if self._others_cache is None:
+                cached = []
+                for c in self.queue:
+                    i = c["info"]
+                    if c["id"] == self.key or c["section"] != self.queue[self.i]["section"] or i.get("track") != self.info.get("track") or i.get("panel_width") != self.info.get("panel_width"):
+                        continue
+                    d, v, src, per, _ = load_traced_curve(self.store, c["id"], i, with_mask=False)
+                    fill_traced_gaps(v, src, per, self.P.settings)
+                    ps = i.get("panel_scale") or {}
+                    sc = dict(left=ps.get("left", i.get("left", 0.0)), right=ps.get("right", i.get("right", 1.0)), type=ps.get("type", i.get("type", "linear")))
+                    cached.append((c["name"], d, value_to_panel(sc, self.width, v)))
+                self._others_cache = cached
+            cached = self._others_cache
+        return [dict(name=name, **series(d, x, top, bottom, px)) for name, d, x in cached]
 
     def snap_x(self, depth: float, x: float, radius: float = 10.0) -> float:
         """Move x to the nearest ink of the grid-removed track image on that depth row (within radius pixels), else keep it."""
-        from .panel_layers import mask_rows
         m = self._row_map()
         if m is None:
             return x
         r = int(round(float(np.interp(depth, m[0], m[1]))))
-        band = mask_rows(self.store, f"B/{self.key}/clean", r - 1, r + 2)
+        pm = self._get_packed_mask(f"B/{self.key}/clean")
+        band = pm.rows(r - 1, r + 2) if pm is not None else None
         if band is None or not band.size:
             return x
         cols = np.flatnonzero(band.any(0)); cols = cols[(cols >= max(3.0, x - radius)) & (cols <= min(self.width - 3.0, x + radius))]
@@ -368,6 +388,9 @@ class TraceEditor:
         return res
 
     def close(self):
+        self._cur = self._spots = self._clean = self._others_cache = None
+        self._retrace_cache.clear()
+        self._packed_masks.clear()
         self.P.close()
 
     # ------------------------------------------------------------------ window

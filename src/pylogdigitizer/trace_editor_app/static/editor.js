@@ -23,8 +23,10 @@
   }
   function renderHeader() {
     $("doc").textContent = st ? st.well.name : "";
-    $("undoBtn").disabled = !st || !st.can_undo; $("redoBtn").disabled = !st || !st.can_redo;
-    $("clearBtn").disabled = !st || !st.n_edits; $("revertBtn").disabled = !st || !st.edits_total;
+    $("undoBtn").disabled = !st || !st.can_undo; $("undoBtn").title = (st && st.can_undo) ? "Undo (Z)" : "Nothing to undo";
+    $("redoBtn").disabled = !st || !st.can_redo; $("redoBtn").title = (st && st.can_redo) ? "Redo (Y)" : "Nothing to redo";
+    $("clearBtn").disabled = !st || !st.n_edits; $("clearBtn").title = (st && st.n_edits) ? "Reset this curve" : "No curve edits to reset";
+    $("revertBtn").disabled = !st || !st.edits_total; $("revertBtn").title = (st && st.edits_total) ? "Clear all well edits" : "No well edits to revert";
     $("mainBtn").disabled = !st || busy; $("empty").hidden = !!st;
     $("dirty").className = st && !st.las_current ? "on" : ""; $("dirty").title = st && !st.las_current ? "Edits not in the LAS yet" : "";
     $("revBtn").className = st && st.is_reviewed ? "reviewed" : ""; $("revBtn").textContent = st && st.is_reviewed ? "✓ Reviewed" : "✓ Review";
@@ -36,7 +38,7 @@
     const q = filter.toLowerCase(), rows = wells.filter(w => !q || w.name.toLowerCase().indexOf(q) >= 0 || w.rel.toLowerCase().indexOf(q) >= 0);
     $("rail").innerHTML = '<div class="tools"><input class="search" id="wellSearch" type="search" placeholder="Find" value="' + esc(filter) + '" title="Part of a well name"><button id="reloadBtn" title="Look for new projects">⟳</button></div>' +
       rows.map(w => '<a class="well' + (st && st.well.id === w.id ? " on" : "") + (w.curves ? "" : " off") + (w.curves && w.reviewed === w.curves ? " done" : "") + '" data-id="' + esc(w.id) + '" title="' + esc(w.rel) + '"><b>' + esc(w.name) + '</b><span class="sub">' +
-        (w.error ? "unreadable" : w.curves ? pctText(w.reviewed, w.curves) : "no trace") + '</span><span class="bar"><i style="width:' + (w.pct || 0) + '%"></i></span></a>').join("");
+        (w.error ? "⚠ unreadable" : w.curves ? (pctText(w.reviewed, w.curves) + (w.min_score != null ? " · QC " + (w.qc_grade || "") + " " + w.min_score : "")) : "○ no trace") + '</span><span class="bar"><i style="width:' + (w.pct || 0) + '%"></i></span></a>').join("");
     $("rail").querySelectorAll(".well").forEach(a => a.onclick = () => openWell(a.dataset.id));
     const s = $("wellSearch"); s.oninput = () => { filter = s.value; const p = s.selectionStart; renderRail(); const n = $("wellSearch"); n.focus(); n.setSelectionRange(p, p); };
     $("reloadBtn").onclick = () => loadWells(false);
@@ -51,7 +53,11 @@
   const openWell = id => guard(async () => { applyState(await post("open", {id: id})); await cv.open(st); });
   const pickCurve = i => guard(async () => { applyState(await post("curve", {index: i})); await cv.open(st); });
   const toggleReviewed = () => guard(async () => { applyState(await post("review", {done: !st.is_reviewed})); });
-  function nextSpot() { if (!st || !st.spots.length) return; const s = cv.nextSpot(); if (s) Shell.toast(s.why); }
+  function nextSpot() {
+    if (st && st.spots && st.spots.length) { const s = cv.nextSpot(); if (s) { Shell.toast(s.why); return; } }
+    const nextWell = wells.find(w => (!st || w.id !== st.well.id) && w.curves && w.reviewed < w.curves);
+    if (nextWell) { openWell(nextWell.id); Shell.toast("Jumped to next worst well: " + nextWell.name); }
+  }
   function history(what) {
     return guard(async () => { const r = await post(what); applyState(r); await cv.update(r); });
   }

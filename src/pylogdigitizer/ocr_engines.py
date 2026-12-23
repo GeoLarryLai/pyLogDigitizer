@@ -14,7 +14,7 @@ import importlib.util, os, threading
 import numpy as np
 
 ENGINES = ("rapidocr",)
-HINTS = {"rapidocr": "pip install rapidocr onnxruntime   (included in: pip install pylogdigitizer)"}
+HINTS = {"rapidocr": "pip install rapidocr onnxruntime"}
 _MODELS = os.path.join(os.path.dirname(__file__), "ocr_models")
 _DEFAULT: str | None = None
 _LOCK = threading.Lock()

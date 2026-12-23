@@ -90,9 +90,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15, macos-15-intel]
         python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
-        exclude:
-          # onnxruntime has no Intel Mac build for Python 3.14 (documented in the README)
-          - { os: macos-15-intel, python: "3.14" }
     steps:
       - uses: actions/setup-python@v5
         with: { python-version: "${{ matrix.python }}" }

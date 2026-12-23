@@ -5,16 +5,17 @@
 <link rel="stylesheet" href="/shell/static/shell.css"><link rel="stylesheet" href="/static/app.css"><link rel="stylesheet" href="/shell/static/curveview.css"><link rel="stylesheet" href="/editor/static/editor.css"></head>
 <body data-step="save">
 <header id="top"><span class="brand" title="pyLogDigitizer"><img src="/static/logo.png" alt="pyLogDigitizer" width="40" height="47"></span><span class="doc" id="doc"></span>
-  <button id="undoBtn" title="Undo (Z)" disabled>↶ Undo</button><button id="redoBtn" title="Redo (Y)" disabled>↷ Redo</button>
-  <button id="clearBtn" title="Clear this curve's edits" disabled>Clear</button><button id="revertBtn" title="Back to the automatic trace" disabled>Revert</button>
-  <button id="keysBtn" class="ghost" title="Shortcuts">?</button><button id="quitBtn" class="ghost" title="Stop the editor">Quit</button></header>
+  <span class="hist-group"><button id="undoBtn" title="Nothing to undo" disabled>↶ Undo</button><button id="redoBtn" title="Nothing to redo" disabled>↷ Redo</button></span>
+  <span class="sep" aria-hidden="true"></span>
+  <span class="danger-group"><button id="clearBtn" class="danger" title="No curve edits to reset" disabled>↺ Reset</button><button id="revertBtn" class="danger" title="No well edits to revert" disabled><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" style="vertical-align:-1px;margin-right:3px"><path d="M2.5 4h11M6 4V2.5h4V4M4.5 4l.7 9.5h5.6L11.5 4"/></svg>Clear all</button></span>
+  <button id="keysBtn" class="ghost" title="Shortcuts (?)">?</button><button id="quitBtn" class="ghost" title="Stop the editor">Quit</button></header>
 <nav id="rail"></nav>
 <main id="main"><div id="empty"><div><h1><img class="home-logo" src="/static/logo.png" alt="pyLogDigitizer" width="130" height="151"></h1><p id="emptyMsg"></p></div></div></main>
-<aside id="side"><div class="head"><button class="main" id="mainBtn" title="Rebuild the well's LAS with your edits" disabled>Save and update LAS</button><i id="dirty" title=""></i></div>
+<aside id="side"><div class="head"><button class="main primary" id="mainBtn" title="Save edits and update LAS (S)" disabled>Save and update LAS</button><i id="dirty" title=""></i></div>
   <div class="body" id="stepBody"><div id="cvPanel"></div>
-    <div class="btnrow"><button id="spotBtn" title="Next problem spot (N)">⚑ Spot</button><button id="revBtn" title="Mark this curve reviewed">✓ Reviewed</button><button id="doneBtn" title="Next curve or well to review (Enter)">Done ▶</button></div></div></aside>
+    <div class="btnrow"><button id="spotBtn" title="Next problem spot (N)">⚑ Spot</button><button id="revBtn" title="Mark this curve reviewed">✓ Reviewed</button><button id="doneBtn" title="Next curve or well (Enter)">Done ▶</button></div></div></aside>
 <footer id="bar"><span class="help" id="help"></span><span id="progtxt"></span><span class="prog" id="prog"><i></i></span></footer>
-<footer class="app-credits" aria-label="Project credits and license"><span>Project by Larry Syu-Heng Lai, PhD.</span><span>AGPL-3.0 or later license</span></footer>
+<footer class="app-credits" aria-label="Project credits and license"><span class="credit-author"><img class="credit-avatar" src="/static/author_avatar.png" alt="Larry Syu-Heng Lai" width="16" height="16">Project by Larry Syu-Heng Lai, PhD.</span><span>AGPL-3.0 or later license</span></footer>
 <div id="keys" hidden>drag dot or point: move · click: new dot · right-click: delete · wheel: scroll · shift+wheel: sideways · ctrl+wheel: zoom · shift+drag: pan · D dot · V void · W wrap · N spot · Z undo · Y redo · S save · Enter done</div>
 <div id="toast"></div>
 <script src="/shell/static/shell.js"></script><script src="/shell/static/curveview.js"></script><script src="/editor/static/editor.js"></script>

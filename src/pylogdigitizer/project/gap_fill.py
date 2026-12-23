@@ -160,11 +160,13 @@ def retrace_gaps(clean, prow, depth, value, sc: dict, max_gap_ft: float = 20.0) 
 
 
 # ---------------------------------------------------------------------------- anchored re-trace and wrap marks
-def retrace_anchors(clean, prow, depth, value, sc: dict, anchors) -> tuple[np.ndarray, np.ndarray]:
+def retrace_anchors(clean, prow, depth, value, sc: dict, anchors, *, cache=None, cache_max: int = 256) -> tuple[np.ndarray, np.ndarray]:
     """Re-trace around each 'retrace' point anchor within its own effect range (ft each side): the anchor is a hard
     waypoint, the range ends stay on the current curve. Overlapping ranges are re-traced together.
-    Returns (values, changed mask)."""
-    P = np.asarray(clean, bool); W = P.shape[1]; v = np.asarray(value, float).copy(); d = np.asarray(depth, float)
+    Returns (values, changed mask). When cache (an OrderedDict owned by one loaded curve) is provided,
+    unchanged disjoint groups reuse their cached output slices bit-for-bit."""
+    P = clean if hasattr(clean, "rows") else np.asarray(clean, bool)
+    W = int(P.shape[1]); v = np.asarray(value, float).copy(); d = np.asarray(depth, float)
     prow = np.asarray(prow, float); changed = np.zeros(len(v), bool)
     pts = sorted((float(a.depth_ft), float(a.value), float(a.settings.get("effect_ft", 1.0))) for a in anchors)
     if not pts or len(prow) != len(v) or len(v) < 3:
@@ -176,11 +178,27 @@ def retrace_anchors(clean, prow, depth, value, sc: dict, anchors) -> tuple[np.nd
         else:
             groups.append(dict(lo=p[0] - p[2], hi=p[0] + p[2], pts=[p]))
     rows_of = lambda dd: float(np.interp(dd, d, prow))
+    sc_key = (float(sc["left"]), float(sc["right"]), sc.get("type")) if cache is not None else None
     for g in groups:
         m = (d >= g["lo"]) & (d <= g["hi"])
         if not m.any():
             continue
         idx = np.flatnonzero(m); a, b = int(idx[0]), int(idx[-1])
+        key = None
+        if cache is not None:
+            v_a = float(v[a]) if np.isfinite(v[a]) else None
+            v_b = float(v[b]) if np.isfinite(v[b]) else None
+            key = (a, b, v_a, v_b, tuple(g["pts"]), sc_key, W)
+            hit = cache.get(key)
+            if hit is not None:
+                cache.move_to_end(key)
+                if hit[0] == "slice":
+                    _, ha, hb, vals = hit
+                    v[ha:hb + 1] = vals; changed[ha:hb + 1] = True
+                else:
+                    for k, val in hit[1]:
+                        v[k] = val; changed[k] = True
+                continue
         way = []
         for k in (a, b):                                  # range ends on the current curve (when it is there and on scale)
             if on_scale(v[k], sc):
@@ -190,8 +208,14 @@ def retrace_anchors(clean, prow, depth, value, sc: dict, anchors) -> tuple[np.nd
         way.sort()
         r0, r1 = int(round(min(prow[a], way[0][0]))), int(round(max(prow[b], way[-1][0])))
         if r1 - r0 < 1:
+            pts_out = []
             for dd, val, _ in g["pts"]:
                 k = int(np.argmin(np.abs(d - dd))); v[k] = val; changed[k] = True
+                pts_out.append((k, val))
+            if cache is not None:
+                cache[key] = ("points", tuple(pts_out))
+                if len(cache) > cache_max:
+                    cache.popitem(last=False)
             continue
         way = [(float(np.clip(r, r0, r1)), x) for r, x in way]
         way[0] = (float(r0), way[0][1]); way[-1] = (float(r1), way[-1][1])
@@ -199,7 +223,14 @@ def retrace_anchors(clean, prow, depth, value, sc: dict, anchors) -> tuple[np.nd
         hw = int(np.clip(HW_BASE * W + HW_SPREAD * spread, HW_MIN * W, HW_MAX * W))
         path = corridor_trace(P, r0, r1, way, hw)
         xk = path[np.clip(prow[a:b + 1].astype(int) - r0, 0, len(path) - 1)]
-        v[a:b + 1] = x_to_value(xk, sc, W); changed[a:b + 1] = True
+        vals = np.asarray(x_to_value(xk, sc, W), float)
+        v[a:b + 1] = vals; changed[a:b + 1] = True
+        if cache is not None:
+            cached_vals = vals.copy()
+            cached_vals.setflags(write=False)
+            cache[key] = ("slice", a, b, cached_vals)
+            if len(cache) > cache_max:
+                cache.popitem(last=False)
     return v, changed
 
 
@@ -212,7 +243,7 @@ def apply_wraps(value, x, depth, sc: dict, W: int, marks, clean=None, prow=None,
     if len(x) != len(v):
         return v
     a_, b_ = float(sc["left"]), float(sc["right"])
-    P = None if clean is None or prow is None or len(prow) != len(v) else np.asarray(clean, bool)
+    P = None if clean is None or prow is None or len(prow) != len(v) else (clean if hasattr(clean, "rows") else np.asarray(clean, bool))
     edge = max(3.0, 0.02 * W)
     for a in marks:
         m = (d >= a.depth_ft) & (d <= a.depth_end_ft) & np.isfinite(x)

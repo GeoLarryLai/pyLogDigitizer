@@ -13,9 +13,9 @@ well logs. It provides:
 * static/shell.css + static/shell.js - step rail, highlighted main button, help bar, progress
   bar, toasts, ``api()`` helper, ``runJob()`` poller. Vanilla JS/CSS, no build step, no CDN.
 """
-from .jobs import JobRunner, Job
+from .jobs import JobRunner, Job, JobCancelled
 from .export import ExportGuard
 from .undo import UndoStack
 from .server import mount_shell, serve, free_port, HOST
 
-__all__ = ["JobRunner", "Job", "ExportGuard", "UndoStack", "mount_shell", "serve", "free_port", "HOST"]
+__all__ = ["JobRunner", "Job", "JobCancelled", "ExportGuard", "UndoStack", "mount_shell", "serve", "free_port", "HOST"]

@@ -43,6 +43,13 @@ def mount_shell(app, runner, guard_of=None) -> None:
             raise HTTPException(404, f"unknown job {jid}")
         return j.as_dict()
 
+    @app.post("/shell/api/jobs/{jid}/cancel")
+    def cancel_job(jid: str):
+        j = runner.cancel(jid)
+        if j is None:
+            raise HTTPException(404, f"unknown job {jid}")
+        return j.as_dict()
+
     @app.post("/shell/api/open_folder")
     def open_folder_route(body: dict = Body(...)):
         p = Path(body.get("path", "")).expanduser()

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pylogdigitizer"
-version = "0.7.0"
+version = "0.7.1"
 description = "Digitize scanned paper well logs and digital-print PDF logs into LAS files"
 readme = "README-pypi.md"
 requires-python = ">=3.10"
@@ -24,7 +24,8 @@ classifiers = [
     "Development Status :: 3 - Alpha",
 ]
 dependencies = ["numpy", "pillow", "lasio", "pandas", "pyyaml", "opencv-python",
-                "rapidocr>=3,<4", "onnxruntime",   # default OCR engine (header + depth labels); PP-OCRv4 models bundled
+                "rapidocr>=3,<4; platform_system != 'Darwin' or platform_machine != 'x86_64' or python_version < '3.14'",
+                "onnxruntime; platform_system != 'Darwin' or platform_machine != 'x86_64' or python_version < '3.14'",   # default OCR engine (skipped on Intel Mac + Python 3.14 where no onnxruntime wheel exists)
                 "fastapi", "uvicorn", "httpx", "matplotlib", "pypdf>=4,<7"]   # Rust tracer built by maturin; torch optional (training / legacy ML cost map only); matplotlib imported lazily (QC plot)
 
 [project.urls]

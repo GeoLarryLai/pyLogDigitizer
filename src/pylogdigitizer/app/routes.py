@@ -24,6 +24,7 @@ the same as for scans. A mixed PDF is traced from its image, with the header nam
 taken from the PDF text.
 """
 from __future__ import annotations
+import hashlib
 from pathlib import Path
 import asyncio, csv, importlib.util, json, re, shutil, tempfile, uuid
 from urllib.parse import unquote, urlsplit
@@ -84,7 +85,8 @@ SNAP_ATTRS = ("dm", "depth_anchors", "depth_checks", "depth_source", "section", 
               "excluded", "excluded_ids", "anchor_window_ft", "backup_intervals", "hidden_intervals", "main_intervals",
               "present_intervals", "present_intervals_user", "print_blocks", "marks", "values", "wraps", "scale", "track",
               "trace_kw", "first_depth", "label_interval", "errors", "depth_section", "depth_sections",
-              "strokes", "decisions", "change_log", "_spots", "grid_lattice", "_pan_raw", "grid_fit")
+              "strokes", "decisions", "change_log", "_spots", "grid_lattice", "_pan_raw", "grid_fit",
+              "text_boxes", "history")
 # editor routes that write files: blocked in the app (the Export step is the only writer)
 BLOCKED = re.compile(r"^/core/api/sessions/[^/]+/(export_las|download_las|save_training|save_session|qc\.png)")
 MUTATING = re.compile(r"^/core/api/sessions/([^/]+)/(section|depth|scale|trace|anchors.*|retrace_all|exclude.*|backup_interval.*)$")
@@ -100,7 +102,8 @@ def features(root: Path) -> dict:
     ml_pkgs = has("torch")                     # ml_models is plain torch (no smp needed)
     return dict(
         ocr=dict(ok=ocr, engine=eng["default"], engines={k: eng[k] for k in ocr_engines.ENGINES},
-                 hint=None if ocr else "no OCR engine: " + ocr_engines.HINTS["rapidocr"]),
+                 hint=None if ocr else "pip install onnxruntime rapidocr",
+                 short_hint=None if ocr else "Needs onnxruntime + rapidocr"),
         ml=dict(ok=bool(ml_pkgs and model), model=str(model) if model else None,
                 hint=None if (ml_pkgs and model) else ("needs: pip install torch" if not ml_pkgs
                                                        else "no U-Net checkpoint in models/ (train one in notebook 02)")),
@@ -108,7 +111,92 @@ def features(root: Path) -> dict:
         backend=ct.backend())
 
 
-# ---------------------------------------------------------------- undo snapshots
+# ---------------------------------------------------------------- helpers: hash, eviction, compact undo
+def _file_sha256(path: str | Path | None) -> str | None:
+    if not path:
+        return None
+    p = Path(path)
+    if not p.is_file():
+        return None
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _drop_stage_cache(e) -> None:
+    """Release straightening stage tile pyramids and warped previews to free RAM."""
+    sg_tiles = getattr(e, "sg_tiles", None)
+    if isinstance(sg_tiles, dict):
+        for pyr in sg_tiles.values():
+            if hasattr(pyr, "clear"):
+                pyr.clear()
+        sg_tiles.clear()
+    for attr in ("sg_warped", "sg_found_lines"):
+        if hasattr(e, attr):
+            setattr(e, attr, None)
+    from pylogdigitizer.memory_release import release_memory
+    release_memory()
+
+
+def _evict_entry(e) -> None:
+    """Clear tile pyramids, stage caches, undo stacks and big array references of an evicted session."""
+    if e is None:
+        return
+    _drop_stage_cache(e)
+    for attr in ("tiles", "grid_tiles"):
+        pyr = getattr(e, attr, None)
+        if pyr is not None and hasattr(pyr, "clear"):
+            pyr.clear()
+    for attr in ("undo", "redo"):
+        st = getattr(e, attr, None)
+        if st is not None and hasattr(st, "clear"):
+            st.clear()
+    for c in getattr(e, "curves", ()) or ():
+        cs = c.get("s") if isinstance(c, dict) else None
+        if cs is not None:
+            cs._prob_map = None
+            cs._pan_raw = None
+    from pylogdigitizer.memory_release import release_memory
+    release_memory()
+
+
+def _same_snap_val(a, b) -> bool:
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, np.ndarray):
+        return False
+    if isinstance(a, (dict, list, tuple)):
+        if len(a) != len(b):
+            return False
+        if isinstance(a, dict):
+            return a.keys() == b.keys() and all(_same_snap_val(a[k], b[k]) for k in a)
+        return all(_same_snap_val(x, y) for x, y in zip(a, b))
+    try:
+        return bool(a == b)
+    except Exception:
+        return False
+
+
+def _diff_snap(old: dict, new: dict) -> dict:
+    """Keep only keys in old whose value differs from new, avoiding pinning unchanged big arrays."""
+    out = {k: v for k, v in old.items() if k not in new or not _same_snap_val(v, new[k])}
+    if old.get("curve_id") != new.get("curve_id") and "curve_id" in old:
+        out["curve_id"] = old["curve_id"]
+    return out
+
+
+def _push_compact(stack: UndoStack, label: str, cur: dict) -> None:
+    if stack.items:
+        prev_lbl, prev_snap = stack.items[-1]
+        if isinstance(prev_snap, dict):
+            stack.items[-1] = (prev_lbl, _diff_snap(prev_snap, cur))
+    stack.push(label, cur)
+
+
 def snapshot(e: _Entry):
     s = e.s; d = {}
     for k in SNAP_ATTRS:
@@ -128,16 +216,18 @@ def restore(e: _Entry, d) -> None:
         select_curve(e, d["curve_id"])
     s = e.s
     for k in SNAP_ATTRS:
-        setattr(s, k, d[k])
-    s.T = d["T"]
-    if d["app"] is not None:
+        if k in d:
+            setattr(s, k, d[k])
+    if "T" in d:
+        s.T = d["T"]
+    if d.get("app") is not None:
         e.app["header_rows"] = d["app"]
     if "header" in d:
         e.header = d["header"]
 
 
 def push_undo(e: _Entry, label: str) -> None:
-    e.undo.push(label, snapshot(e))
+    _push_compact(e.undo, label, snapshot(e))
     if getattr(e, "redo", None) is not None:          # a new change: nothing left to redo
         e.redo.clear()
 
@@ -723,6 +813,9 @@ def install(app, root: Path, runner) -> None:
                 e.app["header_ocr"] = header_rows(e.header); e.app["header_rows"] = json.loads(json.dumps(e.app["header_ocr"]))
             except Exception as ex:      # header OCR is advisory: never blocks the workflow
                 s.errors["header"] = f"{type(ex).__name__}: {ex}"
+        labels = names = rgb = None        # free full RGB + colour classification arrays once no longer needed
+        from pylogdigitizer.memory_release import release_memory
+        release_memory()
         if s.pan is not None and (s.L is None or not s.L.track_names):
             s.auto_trace()
         n_cur = 0
@@ -845,6 +938,13 @@ def install(app, root: Path, runner) -> None:
                     except Exception as ex:          # the traced curves stay; only the header source changes
                         e.base.errors["mixed"] = f"PDF text header not used: {type(ex).__name__}: {ex}"
             e.app["input"] = dict(found, used=use, method=method)
+            rep = body.get("replace_sid")
+            if rep and rep != e.sid and rep in sessions:
+                _evict_entry(sessions.pop(rep, None))
+            cap = int(getattr(app.state, "max_sessions", 4))
+            while len(sessions) >= max(1, cap):
+                oldest = next(iter(sessions))
+                _evict_entry(sessions.pop(oldest, None))
             sessions[e.sid] = e
             return dict(sid=e.sid, n_curves=len(e.curves), input=use)
         return job(None, "Load scan", work)
@@ -885,6 +985,7 @@ def install(app, root: Path, runner) -> None:
             st = auto_straight(rotated_copy(scan, deg) if deg else scan, b, j) if had else None
             n = build_entry(scan, e.base.las_path, b, j, sid=sid, rotate=deg, straight=st)
             sessions[sid] = n
+            _evict_entry(e)
             return dict(sid=sid, rotate=deg)
         return job(e, "Rotate", work)
 
@@ -1235,6 +1336,7 @@ def install(app, root: Path, runner) -> None:
         def work(j):
             n = build_entry(scan, e.base.las_path, b, j, sid=sid, rotate=rot, straight=keep)
             sessions[sid] = n
+            _evict_entry(e)
             if before is not None:
                 try:
                     from pylogdigitizer.scan_io import load_ink
@@ -1260,8 +1362,16 @@ def install(app, root: Path, runner) -> None:
             n = build_entry(scan, e.base.las_path, b, j, sid=sid, rotate=rot)
             n.app["straighten"] = dict(st, applied=False) if keep else None
             sessions[sid] = n
+            _evict_entry(e)
             return dict(sid=sid)
         return job(e, "Remove straightening", work)
+
+    @app.post("/app/api/{sid}/drop_stage_cache")
+    def drop_stage_cache(sid: str):
+        """Drop straightening stage tile pyramids when leaving the Open/Prepare tab."""
+        e = get(sid)
+        _drop_stage_cache(e)
+        return dict(ok=True)
 
     # ---------------- 0.5.0 segmenter models: pick, save fixes as training data, train
     def model_info() -> dict:
@@ -2115,7 +2225,7 @@ def install(app, root: Path, runner) -> None:
             it = e.undo.pop()
             if it is None:
                 raise HTTPException(400, "nothing to undo")
-            e.redo.push(it[0], snapshot(e))
+            _push_compact(e.redo, it[0], snapshot(e))
             restore(e, it[1])
         remember(e)
         return dict(undone=it[0], **state(e))
@@ -2127,7 +2237,7 @@ def install(app, root: Path, runner) -> None:
             it = e.redo.pop()
             if it is None:
                 raise HTTPException(400, "nothing to redo")
-            e.undo.push(it[0], snapshot(e))
+            _push_compact(e.undo, it[0], snapshot(e))
             restore(e, it[1])
         remember(e)
         return dict(redone=it[0], **state(e))
@@ -2350,15 +2460,44 @@ def install(app, root: Path, runner) -> None:
         for k in kinds:
             if k == "las":
                 def wlas(p):
+                    from pylogdigitizer import __version__ as _ver
                     from pylogdigitizer.las_export import common_grid, write_las
                     keys = dict(zip((c["id"] for c in e.curves), unique_keys(c["name"] for c in e.curves)))
-                    series = {keys[c["id"]]: curve_series(c) for c in e.curves
-                              if c["s"].T is not None and c["s"].dm is not None}
+                    traced_curves = [c for c in e.curves if c["s"].T is not None and c["s"].dm is not None]
+                    series = {keys[c["id"]]: curve_series(c) for c in traced_curves}
                     if not series:
                         raise SessionError("nothing traced yet")
                     g, cv = common_grid(series, step=step)
                     units = {keys[c["id"]]: (c.get("unit") or UNITS.get(c["name"].split(":")[0], "")) for c in e.curves}
-                    return write_las(p, g, cv, units=units, well={"WELL": e.base.well, "SRVC": "pyLogDigitizer app"})
+                    # Per-curve source flags (<CURVE>_SRC): 0=null, 1=traced, 2=edited/anchor, 3=bridged/text
+                    for c in traced_curves:
+                        ck = keys[c["id"]]; cs = c["s"]; vals = cv[ck]
+                        src = np.where(np.isfinite(vals), 1.0, 0.0)
+                        if cs.dm is not None:
+                            for tb in getattr(cs, "text_boxes", ()) or ():
+                                try:
+                                    d0 = float(cs.dm.row_to_depth(tb.get("r0", tb.get("y0", 0))))
+                                    d1 = float(cs.dm.row_to_depth(tb.get("r1", tb.get("y1", 0))))
+                                    lo, hi = (d0, d1) if d0 <= d1 else (d1, d0)
+                                    m = (g >= lo) & (g <= hi) & np.isfinite(vals)
+                                    src[m] = 3.0
+                                except Exception:
+                                    pass
+                            for r_anc, _ in getattr(cs, "anchors", ()) or ():
+                                try:
+                                    da = float(cs.dm.row_to_depth(r_anc))
+                                    m = (np.abs(g - da) <= max(step, 2.0)) & np.isfinite(vals)
+                                    src[m] = 2.0
+                                except Exception:
+                                    pass
+                        cv[f"{ck}_SRC"] = src
+                        units[f"{ck}_SRC"] = "flag"
+                    scan_src = e.app.get("raw_src") or (e.app.get("body") or {}).get("scan") or e.base.scan_path
+                    sha = _file_sha256(scan_src) or _file_sha256(resolve(scan_src) if scan_src else None) or "unknown"
+                    other = (f"pyLogDigitizer {_ver}\n"
+                             f"scan_sha256: {sha}\n"
+                             f"source_flags: 0=null 1=traced 2=edited 3=bridged")
+                    return write_las(p, g, cv, units=units, well={"WELL": e.base.well, "SRVC": "pyLogDigitizer app"}, other=other)
                 fname = name + ".las" if len(e.curves) == 1 else f"{stem}.las"
                 out.append(locked(e, lambda s: e.guard.write(fname, wlas)))
             elif k == "csv":

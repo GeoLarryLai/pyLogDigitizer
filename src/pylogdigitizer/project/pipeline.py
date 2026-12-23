@@ -312,7 +312,7 @@ def build_curve(store: ProjectStore, cid: str, info: dict | None, name: str, set
 
 
 def apply_fixes(store: ProjectStore, curve: str, depth: np.ndarray, value: np.ndarray, source: np.ndarray,
-                ctx: dict | None = None) -> dict:
+                ctx: dict | None = None, *, retrace_cache=None) -> dict:
     """Apply the anchors of one curve (well-level name; anchors are by depth, so only those inside this
     section's depth range count), each with its own settings, in place.
     'retrace' points: the curve is re-traced on the grid-removed track image within each anchor's own effect_ft,
@@ -329,7 +329,7 @@ def apply_fixes(store: ProjectStore, curve: str, depth: np.ndarray, value: np.nd
     ok_img = ctx.get("clean") is not None and ctx.get("scale") and ctx.get("prow") is not None and len(ctx["prow"]) == len(value)
     ret = [a for a in anchors if a.kind == "point" and a.settings.get("method", "retrace") != "drag"]
     if ret and ok_img:
-        nv, ch = gf.retrace_anchors(ctx["clean"], ctx["prow"], depth, value, ctx["scale"], ret)
+        nv, ch = gf.retrace_anchors(ctx["clean"], ctx["prow"], depth, value, ctx["scale"], ret, cache=retrace_cache)
         value[ch] = nv[ch]; source[ch & np.isfinite(nv)] = SOURCE_RETRACED
         out["retraced_anchors"] = len(ret)
     elif ret:

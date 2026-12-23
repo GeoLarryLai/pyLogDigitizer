@@ -10,7 +10,7 @@ const BASE = () => viewer.world.getItemAt(0);
 const {$, api, runJob, toast} = Shell;
 const TAB10 = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf"];
 const STEPS = [{id: "open", title: "Open / Project"}, {id: "prepare", title: "Prepare"}, {id: "tracks", title: "Tracks & depth"},
-  {id: "curves", title: "Curves & scales"}, {id: "trace", title: "Trace"}, {id: "fix", title: "Trace & fix"}, {id: "save", title: "Check & save"}];
+  {id: "curves", title: "Curves & scales"}, {id: "trace", title: "Trace"}, {id: "fix", title: "Fix"}, {id: "save", title: "Check & save"}];
 const SAVE_I = STEPS.length - 1;
 let HW = [];
 let FXCV = null, FXAPI = null;      // the shared curve view of Trace & fix
@@ -24,7 +24,7 @@ const ANCHOR_LABEL = "curve anchors";   // working name for the high-confidence 
 const fmt = (v, d = 1) => v == null || !isFinite(v) ? "–" : (+v).toFixed(d);
 const E = p => `/core/api/sessions/${SID}${p}`, A = p => `/app/api/${SID}${p}`;
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
-const off = f => f && !f.ok ? `disabled title="${esc(f.hint)}"` : "";
+const off = f => f && !f.ok ? `disabled title="${esc(f.short_hint || "Needs onnxruntime + rapidocr")}"` : "";
 const active = () => (CURV?.curves || []).find(c => c.id === CURV.active);
 
 // ------------------------------------------------------------------ state + viewer + layers
@@ -236,12 +236,29 @@ function drawCandidates(c, P, vis) {         // the other lines the tracer found
 window.addEventListener("resize", draw);
 
 // ------------------------------------------------------------------ clicks + keys
+function inlinePrompt(ev, {label, value = "", placeholder = "", type = "text"}) {
+  return new Promise(resolve => {
+    document.querySelectorAll(".inline-pop").forEach(el => el.remove());
+    const pop = document.createElement("div"); pop.className = "inline-pop";
+    const oe = ev?.originalEvent || {};
+    const px = Math.min(window.innerWidth - 280, Math.max(12, (oe.clientX || 260) + 10));
+    const py = Math.min(window.innerHeight - 130, Math.max(52, (oe.clientY || 140) + 10));
+    pop.style.left = px + "px"; pop.style.top = py + "px";
+    pop.innerHTML = `<label>${esc(label)}</label><input type="${type}" value="${esc(value)}" placeholder="${esc(placeholder)}"><div class="pop-btns"><button type="button" class="p-cancel">Cancel</button><button type="button" class="primary p-ok">OK</button></div>`;
+    document.body.appendChild(pop);
+    const inp = pop.querySelector("input"); inp.focus(); inp.select();
+    const done = val => { pop.remove(); resolve(val); };
+    pop.querySelector(".p-ok").onclick = () => done(inp.value);
+    pop.querySelector(".p-cancel").onclick = () => done(null);
+    inp.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); done(inp.value); } else if (e.key === "Escape") { e.preventDefault(); done(null); } };
+  });
+}
 async function onClick(ev) {
   if (!ev.quick || mode === "pan") return; ev.preventDefaultAction = true;
   const ip = BASE().viewerElementToImageCoordinates(ev.position), row = ip.y, x = ip.x;
   try {
     if (mode === "word") { const w = HW.find(w => row >= w.y0 - 3 && row <= w.y1 + 3 && x >= w.x0 - 3 && x <= w.x1 + 3); if (!w) return;
-      const t = prompt(`OCR read "${w.ocr_text || w.text}" (confidence ${Math.round(w.conf)}). Correct text (empty = delete):`, w.text); if (t === null || t === w.text) return;
+      const t = await inlinePrompt(ev, {label: `OCR "${w.ocr_text || w.text}" (${Math.round(w.conf)}%) · empty deletes`, value: w.text}); if (t === null || t === w.text) return;
       HDR = Object.assign(HDR || {}, await api("POST", A("/header/words"), {track: w.track, edits: [{i: w.i, text: t}]}));
       HW = (await api("GET", A("/header/words"))).words; draw(); return; }
     if (mode === "sgnode") { if (Date.now() - (SGDRAG?.t || 0) < 300) return; SGDRAG = null; const oe = ev.originalEvent || {};
@@ -252,9 +269,9 @@ async function onClick(ev) {
     else if (mode === "dsec") { const d = (ST.depth_sections || []).find(d => row >= d.row0 && row <= d.row1);
       if (d) await chooseSection(d.index); return; }
     else if (mode === "sample") { const r = await api("POST", A("/color/sample"), {row, x});
-      const name = prompt(`RGB ${r.rgb.join(", ")}. Name for this colour:`, "custom"); if (!name) return;
+      const name = await inlinePrompt(ev, {label: `RGB ${r.rgb.join(", ")} · colour name`, value: "custom"}); if (!name) return;
       PAL.palette[name.trim()] = r.rgb; await api("POST", A("/color"), {palette: PAL.palette}); renderPalette(); return; }
-    else if (mode === "label") { const v = prompt(`Depth (ft) of the label at row ${row.toFixed(0)}?`);
+    else if (mode === "label") { const v = await inlinePrompt(ev, {label: `Depth (ft) at row ${row.toFixed(0)}`, type: "number", placeholder: "e.g. 4200"});
       if (v === null || v === "" || !isFinite(+v)) return; LBL.push({row, ocr: null, value: +v, added: true}); LBL.sort((a, b) => a.row - b.row); dirty(true); renderLabels(); draw(); return; }
     await refresh();
   } catch (e) { console.warn(e); }
@@ -283,8 +300,9 @@ document.addEventListener("keydown", e => {
 async function undo() { if (FXCV) return fxHist("undo"); if (!SID || !ST?.undo.length) return; const r = await api("POST", A("/undo")); toast("undone: " + r.undone); await afterUndo(); }
 async function redo() { if (FXCV) return fxHist("redo"); if (!SID || !(ST?.redo || []).length) return; const r = await api("POST", A("/redo")); toast("redone: " + r.redone); await afterUndo(); }
 async function afterUndo() { await loadCurves(); if (STEP === "tracks") await loadLabels(); await refresh(); loadHighlight(); render(false); }
-async function clearFixes() { if (FXCV && confirm("Remove every dot of this curve? (Undo brings them back.)")) fxHist("clear"); }
-$("undoBtn").onclick = undo; $("redoBtn").onclick = redo; $("clearBtn").onclick = clearFixes;
+async function clearFixes() { if (FXCV && confirm("Clear all edits on this curve? Undo restores them.")) { await fxHist("clear"); toast("Curve edits cleared · press Z to undo"); } }
+async function resetCurve() { if (FXCV && confirm("Reset this curve to its automatic trace? Undo restores edits.")) { await fxHist("clear"); toast("Curve reset · press Z to undo"); } }
+$("undoBtn").onclick = undo; $("redoBtn").onclick = redo; $("clearBtn").onclick = clearFixes; if ($("resetCurveBtn")) $("resetCurveBtn").onclick = resetCurve;
 const dirty = on => $("dirty").innerHTML = on ? '<span class="warnc">● not applied</span>' : "";
 const tool = (m, key, label, dis) => `<button class="tool" data-mode="${m}" data-key="${key}" ${dis || ""}>${label} <span class="kbd">${key.toUpperCase()}</span></button>`;
 function bindTools() { document.querySelectorAll("button.tool").forEach(b => b.onclick = () => setMode(mode === b.dataset.mode ? "pan" : b.dataset.mode)); }
@@ -315,7 +333,9 @@ function fig(html, small) { $("fig").classList.remove("sg", "sgstage"); $("fig")
 const R = {};
 async function render(refit = true) { if (FXCV && STEP !== "fix") await leaveFix(); const st = STEPS.findIndex(s => s.id === STEP); setMode("pan"); dirty(false); fig("");
   if (STEP !== "prepare" && (SGSTAGE || window._stageOpen)) await closeStageView();
-  $("clearBtn").disabled = true;
+  if (SID && STEP !== "open" && STEP !== "prepare") api("POST", A("/drop_stage_cache")).catch(() => {});
+  $("clearBtn").disabled = true; $("clearBtn").title = "No edits to clear";
+  if ($("resetCurveBtn")) { $("resetCurveBtn").disabled = true; $("resetCurveBtn").title = "No curve edits to reset"; }
   $("stepTitle").textContent = `${st + 1} · ${STEPS[st].title}`; $("mainBtn").disabled = false;
   document.body.dataset.step = $("main").dataset.step = STEP; $("tabBadge").textContent = `${st + 1} · ${STEPS[st].title}`;
   const save = STEP === "save" && !!SID;                   // Check and save: scan left, logs right
@@ -643,23 +663,24 @@ R.open = () => {
   if (ST?.input?.kind) { renderKind(ST.input, /\.pdf$/i.test(ST.scan_name || "")); if (VEC()) $("pdfPage").value = (ST.vector?.page ?? 0) + 1; }
   else if (catPath()) showKind(catPath());
   $("filePick").onchange = async () => { const fp = $("filePick").files[0]; $("fileName").textContent = fp?.name || ""; UP = null;
-    if (fp) { UP = await upload(fp); await showKind(UP); if (ST) $("mainBtn").textContent = "Open & analyse (replaces current)"; } };
+    if (fp) { UP = await upload(fp); await showKind(UP); if (ST) $("mainBtn").textContent = "Open scan"; } };
   $("lasPick").onchange = () => { $("lasName").textContent = $("lasPick").files[0]?.name || ""; };
   if (multi) { ST.depth_sections.forEach(d => on("dsec" + d.index, () => chooseSection(d.index))); setTimeout(() => { mode = "dsec"; }, 0); }
-  main(ST ? "Continue" : "Open & analyse", async () => {
+  main(ST ? "Continue" : "Open scan", async () => {
     const fp = $("filePick").files[0], lp = $("lasPick").files[0];
     if (ST && !fp && $("cat").dataset.touched !== "1" && $("method").dataset.touched !== "1") { if (multi && ST.errors?.depth_section) { toast("pick a depth section first", true); return; } next(); return; }
     let body;
     if (fp) body = {scan: UP || await upload(fp), curve: "GR", well: fp.name.replace(/\.[^.]+$/, ""), las: lp ? await upload(lp) : null, settings: {}, auto_layout: $("autoLayout").checked};
     else { const c = INFO.catalog[+$("cat").value]; body = {scan: c.scan, curve: c.curve, well: c.well, las: lp ? await upload(lp) : c.las, settings: c.settings, auto_layout: $("autoLayout").checked}; }
     body.method = $("method").value; body.straighten = $("doStraight") ? $("doStraight").checked : true; if (!$("pageRow").hidden) body.page = Math.max(0, (+$("pdfPage").value || 1) - 1);
+    if (SID) body.replace_sid = SID;
     const r = await runJob("/app/api/open", body, "loading");
     await afterLoad(r.sid); applyInputMode(); render(false);
     if (VEC()) { Shell.go(SAVE_I); return; }
     if (!((ST.depth_sections || []).length > 1 && ST.errors?.depth_section)) next();
   });
-  $("cat").onchange = () => { $("cat").dataset.touched = "1"; showKind(catPath()); if (ST) $("mainBtn").textContent = "Open & analyse (replaces current)"; };
-  $("method").onchange = () => { $("method").dataset.touched = "1"; if (ST) $("mainBtn").textContent = "Open & analyse (replaces current)"; };
+  $("cat").onchange = () => { $("cat").dataset.touched = "1"; showKind(catPath()); if (ST) $("mainBtn").textContent = "Open scan"; };
+  $("method").onchange = () => { $("method").dataset.touched = "1"; if (ST) $("mainBtn").textContent = "Open scan"; };
 };
 // Prepare: straighten or rotate a crooked sheet (optional) -------------
 R.prepare = () => {
@@ -800,7 +821,7 @@ function popCurves() {                   // up to three scales to show as pop-up
   return out;
 }
 function hdrSummary() {
-  if (!HLN || !HLN.n_words) return `<span class="note">No header words were read${INFO.features.ocr.ok ? "" : " (OCR is not installed)"}.</span>`;
+  if (!HLN || !HLN.n_words) return `<span class="note">No header words${INFO.features.ocr.ok ? "" : " · OCR off (<code>pip install onnxruntime rapidocr</code>)"}.</span>`;
   const nm = new Set(HLN.lines.map(L => L.curve).filter(Boolean)).size, mc = HLN.mean_conf;
   return `<div class="hdr-meter"><i style="width:${Math.round(mc)}%;background:${mc >= 90 ? "#16a34a" : mc >= 70 ? "#d97706" : "#dc2626"}"></i></div>
     <b>${HLN.n_words}</b> words read · mean confidence <b>${Math.round(mc)} %</b> · ${HLN.n_low ? `<span class="warnc">${HLN.n_low} below 80 %</span>` : "none below 80 %"} · ${nm} of ${CURV.curves.length} curves matched to a header line`;
@@ -835,7 +856,7 @@ function renderCurvesView(refit = true) {
     $("cvBody").innerHTML = `
       ${(ST.multi_notes || []).length ? `<div class="note">${ST.multi_notes.map(esc).join("<br>")}</div>` : ""}
       <div class="list clist" id="curveList"></div>
-      <h3>Header OCR</h3><div class="card" id="hdrSum">${hdrSummary()}</div><div class="row"><button id="toHdr">Check the header and scales</button></div>
+      <h3>Header OCR <span class="qhelp" tabindex="0">?<span class="qtip"><ul><li>Click a word on the scan to fix OCR text.</li><li>Edit scale left/right or units directly in the table.</li></ul></span></span></h3><div class="card" id="hdrSum">${hdrSummary()}</div><div class="row"><button id="toHdr">Check the header and scales</button></div>
       ${isCol ? `<details class="more"><summary>Ink colours</summary><table class="t fit" id="palTbl"></table><div class="row">${tool("sample", "c", "Pick colour")}<button id="palApply">Identify again with these colours</button></div></details>` : ""}`;
     renderCurveList(); if (isCol) renderPalette();
     on("toHdr", async () => { CVIEW = "header"; renderCurvesView(); });
@@ -907,7 +928,10 @@ function fxTabs(s) {
   const sl = FXCV.slot();
   sl.innerHTML = s.curves.map(c => '<button data-i="' + c.i + '" class="' + (c.i === s.current ? "on " : "") + (c.edits ? "ed" : "") + '" title="' + esc(c.name) + '">' + esc(c.name) + "</button>").join("");
   sl.querySelectorAll("button").forEach(b => b.onclick = async () => { const n = await FXAPI.post("curve", {index: +b.dataset.i}); fxTabs(n); await FXCV.open(n); });
-  $("undoBtn").disabled = !s.can_undo; $("redoBtn").disabled = !s.can_redo; $("clearBtn").disabled = !s.n_edits;
+  $("undoBtn").disabled = !s.can_undo; $("undoBtn").title = s.can_undo ? "Undo (Z)" : "Nothing to undo";
+  $("redoBtn").disabled = !s.can_redo; $("redoBtn").title = s.can_redo ? "Redo (Y)" : "Nothing to redo";
+  $("clearBtn").disabled = !s.n_edits; $("clearBtn").title = s.n_edits ? "Clear this curve's edits" : "No edits to clear";
+  if ($("resetCurveBtn")) { $("resetCurveBtn").disabled = !s.n_edits; $("resetCurveBtn").title = s.n_edits ? "Reset this curve" : "No curve edits to reset"; }
 }
 async function fxHist(what) { if (!FXCV) return; const s = await FXAPI.post(what); fxTabs(s); await FXCV.update(s); }
 async function leaveFix() {         // the fixes made in the curve view go back onto the curves' sessions

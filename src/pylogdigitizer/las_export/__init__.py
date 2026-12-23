@@ -126,7 +126,8 @@ def verify_las(path: str | Path, depth, curves: dict, null: float = -999.25, tol
 
 def write_las(path: str | Path, depth: np.ndarray, curves: dict[str, np.ndarray],
               units: dict[str, str] | None = None, well: dict[str, str] | None = None,
-              depth_unit: str = "FT", null: float = -999.25, check: bool = True) -> Path:
+              depth_unit: str = "FT", null: float = -999.25, check: bool = True,
+              other: str | None = None) -> Path:
     """Write curves (same length as depth) to LAS 2.0. With ``check`` (default) the data are
     checked first (:func:`check_las_data`: hard problems raise LASExportError, the rest are
     issued as warnings) and the file is read back after writing (:func:`verify_las`)."""
@@ -143,6 +144,8 @@ def write_las(path: str | Path, depth: np.ndarray, curves: dict[str, np.ndarray]
     for name, arr in curves.items():
         a = np.where(np.isnan(arr), null, arr)
         las.append_curve(name, a, unit=units.get(name, ""), descr="digitized by pyLogDigitizer")
+    if other:
+        las.other = str(other)
     las.write(str(path), version=2.0)
     if check:
         prob = verify_las(path, depth, curves, null)

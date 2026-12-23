@@ -91,3 +91,6 @@ details.dd .ddl{max-height:220px;overflow:auto;margin-top:4px} details.dd label{
 /* Trace & fix: tool panel on the left, overview strip on the right, colour legend */
 #top #redoBtn,#top #clearBtn{margin-left:4px}
 #cvHost{position:absolute;inset:0;z-index:20;background:#fff}
+
+.credit-author{display:inline-flex;align-items:center;gap:6px}
+.credit-avatar{width:16px;height:16px;border-radius:50%;object-fit:cover;border:1px solid rgba(0,0,0,.14);flex:none}
