@@ -223,7 +223,13 @@ def build_app(project_dir: str = ".") -> FastAPI:
             s.open()
         except Exception as ex:   # unreadable file etc.
             raise HTTPException(400, f"{type(ex).__name__}: {ex}")
-        sid = uuid.uuid4().hex[:10]; sessions[sid] = e = _Entry(s)
+        sid = uuid.uuid4().hex[:10]
+        cap = max(1, int(getattr(app.state, "max_sessions", 4)))   # bounded: oldest sessions of earlier wells are closed
+        while len(sessions) >= cap:
+            old = sessions.pop(next(iter(sessions)), None)
+            if old is not None and hasattr(old.tiles, "clear"):
+                old.tiles.clear()
+        sessions[sid] = e = _Entry(s)
         if body.get("trace", True) and s.pan is not None:
             run(e, lambda s: s.auto_trace())
         return dict(sid=sid, **state(e))

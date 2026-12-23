@@ -180,6 +180,11 @@ def predict_cached(ink: np.ndarray, path=None) -> np.ndarray:
     return hit
 
 
+def clear_prediction_cache() -> None:
+    """Drop memoised segmenter predictions (e.g. when switching wells). Results never change: the next call recomputes."""
+    _PRED_CACHE.clear()
+
+
 def available(path=None) -> bool:
     try:
         import onnxruntime  # noqa: F401

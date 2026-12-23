@@ -127,17 +127,26 @@ def _file_sha256(path: str | Path | None) -> str | None:
 
 def _drop_stage_cache(e) -> None:
     """Release straightening stage tile pyramids and warped previews to free RAM."""
-    sg_tiles = getattr(e, "sg_tiles", None)
-    if isinstance(sg_tiles, dict):
-        for pyr in sg_tiles.values():
-            if hasattr(pyr, "clear"):
-                pyr.clear()
-        sg_tiles.clear()
+    # stage pyramids live in e.stage_tiles (see stage_tiles()); "evened" / "grid_removed" entries are the
+    # session's own e.tiles / e.grid_tiles, which stay in use by the main viewer and are not cleared here
+    for name in ("stage_tiles", "sg_tiles"):
+        store = getattr(e, name, None)
+        if isinstance(store, dict):
+            keep = {id(getattr(e, a, None)) for a in ("tiles", "grid_tiles")}
+            for pyr in list(store.values()):
+                if id(pyr) not in keep and hasattr(pyr, "clear"):
+                    pyr.clear()
+            store.clear()
     for attr in ("sg_warped", "sg_found_lines"):
         if hasattr(e, attr):
             setattr(e, attr, None)
     from pylogdigitizer.memory_release import release_memory
     release_memory()
+
+
+def _clear_pred_cache() -> None:
+    from pylogdigitizer import segmentation
+    segmentation._PRED_CACHE.clear()
 
 
 def _evict_entry(e) -> None:
@@ -921,6 +930,7 @@ def install(app, root: Path, runner) -> None:
                                      "pick page 1 (vector PDFs can use any page)")
 
         def work(j):
+            _clear_pred_cache()          # a new well: drop the previous well's cached segmenter predictions
             if use == "vector":
                 e = build_vector(scan, las, body, j, page)
             else:
