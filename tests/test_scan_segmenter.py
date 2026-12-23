@@ -125,6 +125,7 @@ def test_synth_overflow_spikes_are_curve_labelled_across_grid():
 
 
 def test_bundled_default_models_load_and_are_small():
+    pytest.importorskip("onnxruntime")
     from pylogdigitizer import scan_segmenter as sg
     import os
     for name in ("default", "overflow"):
